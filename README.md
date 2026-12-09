@@ -92,9 +92,9 @@ RESTART='…' PIDOF='…' DATABASE_URL=… bench/run.sh NAME http://localhost:31
 ```
 
 Results are in [docs/benchmark.md](docs/benchmark.md). In short, on one 4-vCPU VM shared with Postgres and the
-load generator: a commit reaches 100 clients of a shape in about 21 ms on both services when idle; at 1000
-inserts/s, shapeline still delivers to 1000 clients in 85 ms (p50) with 47 MB of memory, while an untuned
-Electric fell seconds behind at 100 clients and used 300–470 MB.
+load generator, at 500–1000 inserts/s a commit reaches 1000 or 5000 live clients in about 8 ms with 50–170 MB
+of memory. Electric, tuned for memory and behind Varnish, comes close on fan-out (7 ms idle) but falls behind
+from about 3000 inserts/s; Bolide's TypeScript `replicationSync` takes 170 ms–1 s for the same fan-out.
 
 ## Limits of the proof of concept
 
@@ -102,7 +102,7 @@ Electric fell seconds behind at 100 clients and used 300–470 MB.
   `KEEP_SECONDS` loads its shapes again. A log on disk is the next step.
 - One instance per slot; no cluster.
 - A table's columns are read once; restart after changing a synced table's columns.
-- No SSE, no CDN caching of shape logs, no compaction.
+- No SSE, no compaction. Responses carry cache headers like Electric's, so a CDN or Varnish can collapse requests.
 
 ## License
 

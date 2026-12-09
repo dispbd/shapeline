@@ -44,6 +44,7 @@ struct Request {
     offset: String,
     handle: Option<String>,
     live: bool,
+    cursor: u64,
 }
 
 fn parse(q: &[(String, String)]) -> Result<Request> {
@@ -72,6 +73,7 @@ fn parse(q: &[(String, String)]) -> Result<Request> {
         offset: get("offset").unwrap_or("-1").to_owned(),
         handle: get("handle").map(str::to_owned),
         live: get("live") == Some("true"),
+        cursor: get("cursor").and_then(|c| c.parse().ok()).unwrap_or(0),
     })
 }
 
@@ -111,6 +113,23 @@ impl Shapes {
     }
 }
 
+// Cache headers like Electric's, so a caching proxy in front (Varnish, a CDN) collapses the requests of the
+// clients of one shape into one. Every response is keyed by its URL (handle, offset, cursor), so caching it is
+// safe: a live response carries a new cursor (`next_cursor`), and the next request asks for a new URL.
+/// A first load: a snapshot that a client newer than a few seconds may share.
+const FIRST_LOAD: &str = "public, max-age=1, stale-while-revalidate=1";
+/// The changes after an offset of a shape: they never change.
+const CATCH_UP: &str = "public, max-age=604800, stale-while-revalidate=2629746";
+/// A live response: the next changes after an offset, or "still up to date" after the long poll.
+const LIVE: &str = "public, max-age=5, stale-while-revalidate=5";
+
+/// The cursor of a live response, like Electric's: the number of 20 s intervals since the epoch, and always past
+/// the client's, so the next request is a new URL for a cache. Clients of a shape that got the same response send
+/// the same cursor, so a caching proxy can still collapse their next requests into one.
+fn next_cursor(asked: u64, now_secs: u64) -> u64 {
+    (now_secs / 20).max(asked + 1)
+}
+
 fn error(status: StatusCode, message: impl std::fmt::Display) -> Response {
     (
         status,
@@ -123,7 +142,10 @@ fn error(status: StatusCode, message: impl std::fmt::Display) -> Response {
 fn reply(handle: &str, body: Value, headers: &[(&'static str, String)], status: StatusCode) -> Response {
     let mut h = HeaderMap::new();
     h.insert("content-type", HeaderValue::from_static("application/json"));
-    h.insert("cache-control", HeaderValue::from_static("no-store"));
+    h.insert(
+        "cache-control",
+        HeaderValue::from_static(if status == StatusCode::OK { FIRST_LOAD } else { "no-store" }),
+    );
     h.insert("electric-handle", HeaderValue::from_str(handle).unwrap_or(HeaderValue::from_static("")));
     for (k, v) in headers {
         if let Ok(v) = HeaderValue::from_str(v) {
@@ -316,14 +338,16 @@ async fn serve(s: &Arc<Shapes>, q: &[(String, String)]) -> Result<Response> {
     }
     let log = {
         let mut logs = s.logs.lock();
-        logs.entry(base.clone())
-            .or_insert_with(|| {
-                Arc::new(ShapeLog {
+        match logs.get(&base) {
+            Some(log) => log.clone(),
+            None => {
+                let log = Arc::new(ShapeLog {
                     table: table.clone(),
                     where_sql: req.where_sql.clone(),
                     columns: columns.clone(),
                     deps: deps.clone(),
                     update: Default::default(),
+                    changed: watch::Sender::new(0),
                     data: RwLock::new(ShapeData {
                         start: offset,
                         done: offset,
@@ -331,15 +355,20 @@ async fn serve(s: &Arc<Shapes>, q: &[(String, String)]) -> Result<Response> {
                         refetch: None,
                         used: Instant::now(),
                     }),
-                })
-            })
-            .clone()
+                });
+                logs.insert(base.clone(), log.clone());
+                tokio::spawn(follow(s.clone(), Arc::downgrade(&log), oids.clone()));
+                log
+            }
+        }
     };
-    // Subscribe before reading, so a commit between the read and the wait still wakes us.
-    let mut versions: Vec<watch::Receiver<u64>> = oids.iter().map(|&o| engine.with_log(o, |log, _| log.version.subscribe())).collect();
-    let mut waited = false;
+    // Subscribe before reading, so new messages between the read and the wait still wake us. Only this shape's
+    // messages wake its clients, not every commit to the table: a client (or a caching proxy in front) makes one
+    // request per batch of changes that concern it.
+    let mut changed = log.changed.subscribe();
+    let deadline = tokio::time::Instant::now() + engine.cfg.long_poll;
+    log.catch_up(s, offset).await?;
     loop {
-        log.catch_up(s, offset).await?;
         // Read under the lock, answer after it: the guard must not live across an await.
         let read = {
             let d = log.data.read();
@@ -347,7 +376,7 @@ async fn serve(s: &Arc<Shapes>, q: &[(String, String)]) -> Result<Response> {
                 None
             } else {
                 let from = d.entries.partition_point(|(p, _)| *p <= offset);
-                if from == d.entries.len() && req.live && !waited {
+                if from == d.entries.len() && req.live && tokio::time::Instant::now() < deadline {
                     Some(None)
                 } else {
                     let page = &d.entries[from..d.entries.len().min(from + PAGE)];
@@ -373,9 +402,7 @@ async fn serve(s: &Arc<Shapes>, q: &[(String, String)]) -> Result<Response> {
         let (mut body, next, caught_up) = match read {
             None => return Ok(refetch()),
             Some(None) => {
-                waited = true;
-                let waits = versions.iter_mut().map(|v| v.changed().boxed());
-                let _ = tokio::time::timeout(engine.cfg.long_poll, futures::future::select_all(waits)).await;
+                let _ = tokio::time::timeout_at(deadline, changed.changed()).await;
                 continue;
             }
             Some(Some(r)) => r,
@@ -392,12 +419,13 @@ async fn serve(s: &Arc<Shapes>, q: &[(String, String)]) -> Result<Response> {
         if req.live {
             headers.push((
                 "electric-cursor",
-                format!("{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis()),
+                next_cursor(req.cursor, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs()).to_string(),
             ));
         } else {
             headers.push(("electric-schema", "{}".into()));
         }
-        return Ok(reply_bytes(&handle, body, &headers, StatusCode::OK));
+        let cache = if req.live { LIVE } else { CATCH_UP };
+        return Ok(reply_bytes(&handle, body, &headers, cache));
     }
 }
 
@@ -409,6 +437,8 @@ pub struct ShapeLog {
     deps: Vec<(Tracked, String)>,
     /// Held while the log is brought up to date, so clients that wake together evaluate the changes once.
     update: tokio::sync::Mutex<()>,
+    /// Bumped when `entries` or `refetch` change: what live clients of the shape wait on.
+    changed: watch::Sender<u64>,
     data: RwLock<ShapeData>,
 }
 
@@ -427,12 +457,20 @@ struct ShapeData {
 impl ShapeLog {
     /// Evaluates the changes the log doesn't have yet: those after `done`, and those after `offset` when an
     /// older client asks.
+    /// Brings the log up to date for a client at `offset`, including changes from before what it has.
     async fn catch_up(&self, s: &Arc<Shapes>, offset: Pos) -> Result<()> {
+        self.data.write().used = Instant::now();
+        self.advance(s, Some(offset)).await.map(|_| ())
+    }
+
+    /// Adds the messages of new changes, and of changes from `offset` on when given. Says whether a client
+    /// waiting at the head has something new.
+    async fn advance(&self, s: &Arc<Shapes>, offset: Option<Pos>) -> Result<bool> {
         let engine = &s.engine;
         let head = engine.with_log(self.table.oid, |_, head| (head, LAST));
         {
             let mut d = self.data.write();
-            d.used = Instant::now();
+            let offset = offset.unwrap_or(d.start);
             // What the table's log no longer has goes here too.
             let floor = engine.with_log(self.table.oid, |log, _| log.floor);
             if d.start < floor {
@@ -442,7 +480,7 @@ impl ShapeLog {
                 d.done = d.done.max(floor);
             }
             if d.done >= head && d.start <= offset {
-                return Ok(());
+                return Ok(false);
             }
         }
         let _guard = self.update.lock().await;
@@ -450,6 +488,8 @@ impl ShapeLog {
             let d = self.data.read();
             (d.start, d.done)
         };
+        let offset = offset.unwrap_or(start);
+        let mut news = false;
         if offset < start {
             let (entries, refetch) = self.evaluate(s, offset, start).await?;
             let mut d = self.data.write();
@@ -460,11 +500,15 @@ impl ShapeLog {
         if done < head {
             let (entries, refetch) = self.evaluate(s, done, head).await?;
             let mut d = self.data.write();
+            news = !entries.is_empty() || refetch.is_some();
             d.entries.extend(entries);
             d.done = head;
             d.refetch = d.refetch.max(refetch);
         }
-        Ok(())
+        if news {
+            self.changed.send_modify(|v| *v += 1);
+        }
+        Ok(news)
     }
 
     /// The messages for the changes in (from, to], and the last change that makes clients load again.
@@ -524,17 +568,37 @@ fn between(changes: &[Arc<Change>], from: Pos, to: Pos) -> Vec<Arc<Change>> {
     changes[a..b.max(a)].to_vec()
 }
 
-fn reply_bytes(handle: &str, body: Vec<u8>, headers: &[(&'static str, String)], status: StatusCode) -> Response {
+fn reply_bytes(handle: &str, body: Vec<u8>, headers: &[(&'static str, String)], cache: &'static str) -> Response {
     let mut h = HeaderMap::new();
     h.insert("content-type", HeaderValue::from_static("application/json"));
-    h.insert("cache-control", HeaderValue::from_static("no-store"));
+    h.insert("cache-control", HeaderValue::from_static(cache));
     h.insert("electric-handle", HeaderValue::from_str(handle).unwrap_or(HeaderValue::from_static("")));
     for (k, v) in headers {
         if let Ok(v) = HeaderValue::from_str(v) {
             h.insert(HeaderName::from_static(k), v);
         }
     }
-    (status, h, body).into_response()
+    (StatusCode::OK, h, body).into_response()
+}
+
+/// Keeps a shape's log up to date while it is kept: evaluates each batch of commits to its tables once and wakes
+/// its live clients only when the batch has messages for them.
+async fn follow(s: Arc<Shapes>, log: std::sync::Weak<ShapeLog>, oids: Vec<u32>) {
+    let mut versions: Vec<watch::Receiver<u64>> = oids.iter().map(|&o| s.engine.with_log(o, |l, _| l.version.subscribe())).collect();
+    loop {
+        // Subscribed first, then brought up to date, so a commit in between isn't missed.
+        let Some(l) = log.upgrade() else { return };
+        if let Err(e) = l.advance(&s, None).await {
+            tracing::warn!("shape log update failed: {e:#}");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        drop(l);
+        let waits = versions.iter_mut().map(|v| v.changed().boxed());
+        // Wakes now and then to notice that the sweep dropped the log.
+        if let Ok((Err(_), _, _)) = tokio::time::timeout(Duration::from_secs(30), futures::future::select_all(waits)).await {
+            return;
+        }
+    }
 }
 
 /// Drops the logs of shapes nobody asked for in a while.
@@ -656,5 +720,12 @@ mod tests {
         assert!(invisible("100:105:", 105));
         assert!(invisible("100:105:102", 102));
         assert!(!invisible("100:105:102", 101));
+    }
+
+    #[test]
+    fn cursor_is_shared_by_clients_and_always_moves_on() {
+        assert_eq!(super::next_cursor(0, 2000), 100);
+        assert_eq!(super::next_cursor(100, 2005), 101);
+        assert_eq!(super::next_cursor(5, 2000), super::next_cursor(5, 2019));
     }
 }
