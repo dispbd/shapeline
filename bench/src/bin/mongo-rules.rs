@@ -268,7 +268,7 @@ async fn main() -> Result<()> {
                     let l = ((n as usize * 7919 + w * 104729) % lists) as i64;
                     let title = format!("{prefix}-{w}-{n}");
                     todos.insert_one(doc! { "list": l, "title": &title }).await?;
-                    if n % 20 == 0 {
+                    if n.is_multiple_of(20) {
                         sampled.lock().push((title, l, Instant::now()));
                     }
                     n += 1;
@@ -287,7 +287,8 @@ async fn main() -> Result<()> {
     }
     let deadline = Instant::now() + Duration::from_secs(10);
     let (mut lag, mut missed) = (vec![], 0);
-    for (title, l, at) in sampled.lock().clone() {
+    let samples = sampled.lock().clone();
+    for (title, l, at) in samples {
         let want = list_members[l as usize].len();
         let got = seen
             .wait(deadline.saturating_duration_since(Instant::now()), |s| {
