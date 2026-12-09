@@ -1,26 +1,26 @@
-//! The change log: reads the WAL through a logical replication slot and keeps recent changes per table in
-//! memory, for the shape handler to filter.
+//! The change log: keeps recent changes per table in memory, for the shape handler to filter. A `Source`
+//! (Postgres's WAL, MongoDB's change stream) fills it.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
-use deadpool_postgres::Pool;
+use anyhow::Result;
 use futures::future::{BoxFuture, FutureExt, Shared};
+use mongodb::bson::Document;
 use parking_lot::{Mutex, RwLock};
-use pgwire_replication::{Lsn, ReplicationClient, ReplicationConfig, ReplicationEvent, TlsConfig};
 use serde_json::{Map, Value};
 use tokio::sync::watch;
 use tracing::{info, warn};
 
-use crate::pgoutput::{self, Message, Relation, TextRow};
-use crate::sql::{ident, literal};
+use crate::source::Source;
 use crate::Config;
 
-/// A place in the change stream: the commit LSN of a transaction and the index of a change in it.
+/// A place in the change stream: the commit position of a transaction (a Postgres LSN, or a MongoDB cluster
+/// time as `seconds << 32 | increment`) and the index of a change in it.
 pub type Pos = (u64, u32);
-/// "Everything of the transactions up to this LSN".
+/// "Everything of the transactions up to this position".
 pub const LAST: u32 = i32::MAX as u32;
 
 pub fn offset_of(p: Pos) -> String {
@@ -34,25 +34,49 @@ pub fn parse_offset(s: &str) -> Option<Pos> {
 
 pub type Row = Map<String, Value>;
 
-/// A transaction being read: its commit LSN, its xid, and its changes by relation.
-type OpenTx = (u64, u32, Vec<(u32, Change)>);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Op {
     Insert,
     Update,
     Delete,
+    /// The table's rows are gone, or changed in a way the log can't describe: clients load their shapes again.
     Truncate,
 }
 
 #[derive(Debug)]
 pub struct Change {
     pub pos: Pos,
+    /// The transaction id, for the `txids` header (Postgres); 0 where there is none.
     pub xid: u32,
     pub op: Op,
     pub new: Option<Row>,
     pub old: Option<Row>,
+    /// The top-level fields an update changed, where the source knows them (MongoDB).
+    pub changed: Option<Vec<String>>,
+    /// The documents themselves, with their types, where the source is MongoDB.
+    pub docs: Option<Box<Docs>>,
     pub at: Instant,
+}
+
+#[derive(Debug, Default)]
+pub struct Docs {
+    pub new: Option<Document>,
+    pub old: Option<Document>,
+}
+
+impl Change {
+    pub fn new(pos: Pos, xid: u32, op: Op, new: Option<Row>, old: Option<Row>) -> Change {
+        Change {
+            pos,
+            xid,
+            op,
+            new,
+            old,
+            changed: None,
+            docs: None,
+            at: Instant::now(),
+        }
+    }
 }
 
 pub struct TableLog {
@@ -66,78 +90,62 @@ pub struct TableLog {
 #[derive(Default)]
 struct State {
     logs: HashMap<u32, TableLog>,
-    /// The last transaction in the logs (or the slot's start): every change up to it has arrived.
+    /// Every change up to this position has arrived.
     head: u64,
-    /// The server's position from keepalives and messages.
+    /// The furthest position the database has said it reached.
     seen: u64,
 }
 
-/// A table as a request names it, after it was set up for replication.
-#[derive(Clone)]
+/// A table (or collection) as a request names it, after it was set up for change capture.
+#[derive(Clone, Debug)]
 pub struct Tracked {
-    pub oid: u32,
-    pub sql_name: String,
-    /// The table's schema: unqualified names in a `where` (a subquery's table) are looked up there first.
+    /// Names its change log.
+    pub id: u32,
+    /// The quoted name, `"schema"."table"` or `"database"."collection"`: the prefix of message keys.
+    pub name: String,
+    /// Postgres: the table's schema, where unqualified names in a subquery are looked up first.
     pub schema: String,
-    /// Every column, in table order: what a request without `columns` gets.
+    /// Every column, in table order: what a request without `columns` gets. Empty for a collection, whose
+    /// documents have whatever fields they have.
     pub columns: Vec<String>,
     /// The primary key's columns, for message keys.
     pub pk: Vec<String>,
-    /// Each column's type oid.
+    /// Postgres: each column's type oid.
     pub types: HashMap<String, u32>,
+}
+
+impl Tracked {
+    /// A collection without a fixed set of columns.
+    pub fn schemaless(&self) -> bool {
+        self.columns.is_empty()
+    }
 }
 
 type TrackFuture = Shared<BoxFuture<'static, Result<Tracked, Arc<anyhow::Error>>>>;
 
 pub struct Engine {
     pub cfg: Config,
-    pub pool: Pool,
+    pub source: Arc<dyn Source>,
     state: RwLock<State>,
-    pub system_id: RwLock<String>,
     tracking: Mutex<HashMap<String, TrackFuture>>,
-    /// True once the stream has read the WAL up to where it was at start.
+    /// True once the stream has read the changes up to where they were at start.
     pub ready: watch::Sender<bool>,
+    failing: AtomicBool,
 }
 
-const MARK: &str = "shapeline";
-
 impl Engine {
-    pub fn new(cfg: Config, pool: Pool) -> Arc<Self> {
+    pub fn new(cfg: Config, source: Arc<dyn Source>) -> Arc<Self> {
         Arc::new(Engine {
             cfg,
-            pool,
+            source,
             state: Default::default(),
-            system_id: Default::default(),
             tracking: Default::default(),
             ready: watch::channel(false).0,
+            failing: AtomicBool::new(false),
         })
     }
 
-    /// Checks the database and creates the publication; fails with a message that says what to fix.
-    pub async fn prepare(&self) -> Result<()> {
-        let db = self.pool.get().await.context("can't connect to DATABASE_URL")?;
-        let wal: String = db.query_one("show wal_level", &[]).await?.get(0);
-        if wal != "logical" {
-            bail!("shapeline needs wal_level=logical, and this Postgres has {wal}. Set it in postgresql.conf (or start the container with `-c wal_level=logical`) and restart Postgres.");
-        }
-        let scs: String = db.query_one("show standard_conforming_strings", &[]).await?.get(0);
-        if scs != "on" {
-            bail!("shapeline needs standard_conforming_strings=on (the default).");
-        }
-        if self.cfg.install {
-            let p = &self.cfg.publication;
-            db.batch_execute(&format!(
-                "do $$ begin if not exists (select 1 from pg_publication where pubname = {}) then create publication {}; end if; end $$",
-                literal(p),
-                ident(p)
-            ))
-            .await
-            .context("can't create the publication; create it yourself and set INSTALL=false")?;
-        }
-        Ok(())
-    }
-
-    /// The table named `name` (as `"schema"."table"`), set up for replication the first time it is asked for.
+    /// The table named `name` (as the source spells it), set up the first time it is asked for.
     pub async fn track(self: &Arc<Self>, name: &str) -> Result<Tracked> {
         let fut = {
             let mut tracking = self.tracking.lock();
@@ -146,7 +154,19 @@ impl Engine {
             } else {
                 let this = self.clone();
                 let key = name.to_owned();
-                let f = async move { this.install(&key).await.map_err(Arc::new) }.boxed().shared();
+                let f = async move {
+                    let t = this.source.install(&key).await.map_err(Arc::new)?;
+                    let mut st = this.state.write();
+                    let head = st.head;
+                    st.logs.entry(t.id).or_insert_with(|| TableLog {
+                        changes: vec![],
+                        floor: (head, LAST),
+                        version: watch::channel(0).0,
+                    });
+                    Ok(t)
+                }
+                .boxed()
+                .shared();
                 tracking.insert(name.to_owned(), f.clone());
                 f
             }
@@ -159,78 +179,31 @@ impl Engine {
         r.map_err(|e| anyhow::anyhow!("{e:#}"))
     }
 
-    async fn install(&self, name: &str) -> Result<Tracked> {
-        let db = self.pool.get().await?;
-        let found = db.query_opt("select c.oid::int8, n.nspname, c.relname, c.relreplident::text from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.oid = to_regclass($1) and c.relkind in ('r', 'p')", &[&name]).await?;
-        let Some(row) = found else { bail!("no table {name} in the database") };
-        let oid = row.get::<_, i64>(0) as u32;
-        let schema: String = row.get(1);
-        let sql_name = format!("{}.{}", ident(&schema), ident(row.get(2)));
-        let sql = "select exists (select 1 from pg_publication_rel r join pg_publication p on p.oid = r.prpubid where p.pubname = $1 and r.prrelid = $2::int8::oid) or exists (select 1 from pg_publication where pubname = $1 and puballtables)";
-        let published: bool = db.query_one(sql, &[&self.cfg.publication, &(oid as i64)]).await?.get(0);
-        let mut identity: String = row.get(3);
-        let mut ok = published;
-        if self.cfg.install && (identity != "f" || !ok) {
-            let mut sql = format!("alter table {sql_name} replica identity full;");
-            if !ok {
-                sql += &format!("alter publication {} add table {sql_name};", ident(&self.cfg.publication));
-            }
-            db.batch_execute(&sql).await.with_context(|| format!("can't prepare {name} for replication"))?;
-            identity = "f".into();
-            ok = true;
-        }
-        if identity != "f" || !ok {
-            bail!("{name} is not ready for replication: run `alter table {sql_name} replica identity full; alter publication {} add table {sql_name};`, or set INSTALL=true", ident(&self.cfg.publication));
-        }
-        let cols = db
-            .query(
-                "select a.attname::text, coalesce(a.attnum = any(i.indkey), false), a.atttypid::int8 from pg_attribute a left join pg_index i on i.indrelid = a.attrelid and i.indisprimary where a.attrelid = $1::int8::oid and a.attnum > 0 and not a.attisdropped order by a.attnum",
-                &[&(oid as i64)],
-            )
-            .await?;
-        let columns: Vec<String> = cols.iter().map(|r| r.get(0)).collect();
-        let pk: Vec<String> = cols.iter().filter(|r| r.get::<_, bool>(1)).map(|r| r.get(0)).collect();
-        let types = cols.iter().map(|r| (r.get::<_, String>(0), r.get::<_, i64>(2) as u32)).collect();
-        if pk.is_empty() {
-            bail!("{name} has no primary key; shapes need one to identify rows");
-        }
-        let mut st = self.state.write();
-        let head = st.head;
-        st.logs.entry(oid).or_insert_with(|| TableLog {
-            changes: vec![],
-            floor: (head, LAST),
-            version: watch::channel(0).0,
-        });
-        Ok(Tracked {
-            oid,
-            sql_name,
-            schema,
-            columns,
-            pk,
-            types,
-        })
-    }
-
-    /// Runs `f` on the log of `oid`.
-    pub fn with_log<T>(&self, oid: u32, f: impl FnOnce(&TableLog, u64) -> T) -> T {
+    /// Runs `f` on the log of the table `id`.
+    pub fn with_log<T>(&self, id: u32, f: impl FnOnce(&TableLog, u64) -> T) -> T {
         let st = self.state.read();
-        f(st.logs.get(&oid).expect("tracked tables have a log"), st.head)
+        f(st.logs.get(&id).expect("tracked tables have a log"), st.head)
     }
 
-    // ---- the stream ----
+    pub fn head(&self) -> u64 {
+        self.state.read().head
+    }
 
-    /// Reads the WAL for as long as the service runs, reconnecting with a growing delay.
+    /// Follows the source for as long as the service runs, reconnecting with a growing delay.
     pub async fn replicate(self: Arc<Self>) {
         let mut backoff = Duration::from_secs(1);
-        let mut failing = false;
         loop {
-            match self.clone().stream(&mut backoff, &mut failing).await {
+            let started = Instant::now();
+            match self.source.clone().run(self.clone()).await {
                 Ok(()) => return,
                 Err(e) => {
-                    if !failing {
+                    // A stream that stayed up a while worked: start again quickly.
+                    if started.elapsed() > Duration::from_secs(30) {
+                        backoff = Duration::from_secs(1);
+                    }
+                    if !self.failing.swap(true, Ordering::Relaxed) {
                         warn!("replication stopped, reconnecting: {e:#}");
                     }
-                    failing = true;
                 }
             }
             tokio::time::sleep(backoff).await;
@@ -238,207 +211,86 @@ impl Engine {
         }
     }
 
-    async fn stream(self: Arc<Self>, backoff: &mut Duration, failing: &mut bool) -> Result<()> {
-        let cfg = &self.cfg;
-        let db = self.pool.get().await?;
-        let slot = &cfg.slot;
-        let other: Option<String> = db
-            .query_opt(
-                "select database::text from pg_replication_slots where slot_name = $1 and database <> current_database()",
-                &[slot],
-            )
-            .await?
-            .map(|r| r.get(0));
-        if let Some(other) = other {
-            bail!("the slot {slot} belongs to the database {other}. Slots are shared by the whole server: set SLOT to another name.");
-        }
-        let mut state = db
-            .query_opt(
-                "select confirmed_flush_lsn::text, wal_status from pg_replication_slots where slot_name = $1",
-                &[slot],
-            )
-            .await?;
-        if state.as_ref().is_some_and(|r| r.get::<_, Option<String>>(1).as_deref() == Some("lost")) {
-            db.execute("select pg_drop_replication_slot($1)", &[slot]).await?;
-            state = None;
-        }
-        let confirmed = state.and_then(|r| r.get::<_, Option<String>>(0));
-        let (from, ack) = match confirmed {
-            None => {
-                let lsn: String = db
-                    .query_one("select lsn::text from pg_create_logical_replication_slot($1, 'pgoutput')", &[slot])
-                    .await?
-                    .get(0);
-                let from = Lsn::parse(&lsn)?.as_u64();
-                // A new slot can't say what happened before it: every client loads its shapes again.
-                let mut st = self.state.write();
-                st.head = from - 1;
-                for log in st.logs.values_mut() {
-                    log.changes.clear();
-                    log.floor = (from - 1, LAST);
-                }
-                (from, from)
+    /// Where the stream starts. With `reset`, the source can't say what happened before `head`: every
+    /// change kept is dropped, and clients load their shapes again. Otherwise the logs, if empty, start there.
+    pub fn start_at(&self, head: u64, reset: bool) {
+        let mut st = self.state.write();
+        if reset {
+            st.head = head;
+            for log in st.logs.values_mut() {
+                log.changes.clear();
+                log.floor = (head, LAST);
             }
-            Some(lsn) => {
-                let confirmed = Lsn::parse(&lsn)?.as_u64();
-                let mut st = self.state.write();
-                if st.head == 0 {
-                    st.head = confirmed.saturating_sub(1);
-                    let head = st.head;
-                    for log in st.logs.values_mut() {
-                        log.floor = (head, LAST);
-                    }
-                }
-                (confirmed.max(st.head + 1), confirmed)
-            }
-        };
-        let url = url::Url::parse(&cfg.database_url)?;
-        let decode = |s: &str| {
-            url::form_urlencoded::parse(s.as_bytes())
-                .map(|(k, _)| k.into_owned())
-                .next()
-                .unwrap_or_default()
-        };
-        let mut rc = ReplicationConfig::new(
-            url.host_str().unwrap_or("localhost"),
-            decode(url.username()),
-            decode(url.password().unwrap_or("")),
-            url.path().trim_start_matches('/'),
-            slot.clone(),
-            cfg.publication.clone(),
-        )
-        .with_port(url.port().unwrap_or(5432))
-        .with_start_lsn(Lsn::from_u64(from))
-        .with_ack_lsn(Lsn::from_u64(ack))
-        .with_status_interval(Duration::from_secs(1))
-        .with_application_name("shapeline")
-        // Values are turned into JSON as `to_jsonb` would (see `typed`), which needs a known text format.
-        .with_options("-c DateStyle=ISO -c TimeZone=UTC -c extra_float_digits=1")
-        .with_buffer_size(8192);
-        if !url.query_pairs().any(|(k, v)| k == "sslmode" && v != "disable") {
-            rc = rc.with_tls(TlsConfig::disabled());
-        }
-        let mut client = ReplicationClient::connect(rc).await?;
-        // Part of every handle, so a handle from another database (or a restored one) is never taken for ours.
-        let id = db.query_one("select system_identifier::text from pg_control_system()", &[]).await;
-        *self.system_id.write() = id.map(|r| r.get(0)).unwrap_or_default();
-
-        // Wait until the stream has read the WAL up to where it is now: after a restart the server first sends
-        // again the changes since the last acknowledged position, and a first load served before they are in
-        // the log would get them again afterwards. The message's own position says when.
-        let mark: String = db.query_one("select pg_logical_emit_message(false, $1, '')::text", &[&MARK]).await?.get(0);
-        let target = Lsn::parse(&mark)?.as_u64();
-        drop(db);
-
-        let mut relations: HashMap<u32, Relation> = HashMap::new();
-        let mut tx: Option<OpenTx> = None;
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
-        let mut steady = Some(Box::pin(tokio::time::sleep(Duration::from_secs(30))));
-        loop {
-            tokio::select! {
-                ev = client.recv() => {
-                    let Some(ev) = ev? else { return Ok(()) };
-                    match ev {
-                        ReplicationEvent::Begin { final_lsn, xid, .. } => tx = Some((final_lsn.as_u64(), xid, vec![])),
-                        ReplicationEvent::XLogData { data, .. } => {
-                            let Some((lsn, xid, changes)) = tx.as_mut() else { continue };
-                            match pgoutput::decode(&data, &relations)? {
-                                Message::Relation(id, rel) => { relations.insert(id, rel); }
-                                Message::Insert { relation, new } => {
-                                    let new = Some(values(&relations[&relation], new));
-                                    changes.push((relation, change(*lsn, *xid, changes.len(), Op::Insert, new, None)));
-                                }
-                                Message::Update { relation, old, new } => {
-                                    let rel = &relations[&relation];
-                                    let (new, old) = (Some(values(rel, new)), old.map(|o| values(rel, o)));
-                                    changes.push((relation, change(*lsn, *xid, changes.len(), Op::Update, new, old)));
-                                }
-                                Message::Delete { relation, old } => {
-                                    let old = Some(values(&relations[&relation], old));
-                                    changes.push((relation, change(*lsn, *xid, changes.len(), Op::Delete, None, old)));
-                                }
-                                Message::Truncate { relations: rels } => {
-                                    for r in rels {
-                                        changes.push((r, change(*lsn, *xid, changes.len(), Op::Truncate, None, None)));
-                                    }
-                                }
-                                Message::Other => {}
-                            }
-                        }
-                        ReplicationEvent::Commit { end_lsn, .. } => {
-                            let t = tx.take();
-                            let woken = self.commit(t, end_lsn.as_u64());
-                            if woken > 0 && *failing {
-                                *failing = false;
-                                *backoff = Duration::from_secs(1);
-                                info!("replicating again");
-                            }
-                        }
-                        ReplicationEvent::KeepAlive { wal_end, .. } => self.saw(wal_end.as_u64()),
-                        ReplicationEvent::Message { lsn, .. } => self.saw(lsn.as_u64()),
-                        ReplicationEvent::StoppedAt { .. } => return Ok(()),
-                    }
-                    if !*self.ready.borrow() && self.state.read().seen.max(self.state.read().head) >= target {
-                        self.ready.send_replace(true);
-                        info!("caught up with the WAL; serving shapes");
-                    }
-                }
-                _ = tick.tick() => {
-                    let ack = self.prune_and_ack(tx.as_ref().map(|t| t.0));
-                    client.update_applied_lsn(Lsn::from_u64(ack));
-                }
-                _ = async { steady.as_mut().unwrap().await }, if steady.is_some() => {
-                    // A message that can't be read ends the stream within moments; one that stays up this long works.
-                    steady = None;
-                    *backoff = Duration::from_secs(1);
-                    if *failing {
-                        *failing = false;
-                        info!("replicating again");
-                    }
-                }
+        } else if st.head == 0 {
+            st.head = head;
+            for log in st.logs.values_mut() {
+                log.floor = (head, LAST);
             }
         }
     }
 
-    fn saw(&self, lsn: u64) {
+    /// Says that the source has read up to `pos`.
+    pub fn saw(&self, pos: u64) {
         let mut st = self.state.write();
-        if lsn > st.seen {
-            st.seen = lsn;
+        if pos > st.seen {
+            st.seen = pos;
         }
     }
 
-    /// Adds a committed transaction's changes to the logs of the tracked tables, and wakes their waiters.
-    fn commit(&self, tx: Option<OpenTx>, end: u64) -> usize {
+    /// Says that every change up to `pos` has arrived, though none of them concerns a tracked table.
+    pub fn advance(&self, pos: u64) {
         let mut st = self.state.write();
-        if end > st.seen {
-            st.seen = end;
+        st.seen = st.seen.max(pos);
+        st.head = st.head.max(pos);
+    }
+
+    /// Marks the engine ready once the stream has reached `target` (a position from when it started).
+    pub fn ready_at(&self, target: u64) {
+        if *self.ready.borrow() {
+            return;
         }
-        // After a reconnect the server may send again what is already here.
-        let Some((lsn, _, changes)) = tx else { return 0 };
-        if lsn <= st.head {
-            return 0;
+        let st = self.state.read();
+        if st.seen.max(st.head) >= target {
+            drop(st);
+            self.ready.send_replace(true);
+            info!("caught up with the database's changes; serving shapes");
         }
-        st.head = lsn;
+    }
+
+    /// Adds a committed transaction's changes (by table id) to the logs of the tracked tables, and wakes their
+    /// waiters. `pos` is the transaction's position; one already in the log (sent again after a reconnect) is
+    /// ignored. Says whether it was added.
+    pub fn commit(&self, pos: u64, changes: Vec<(u32, Change)>) -> bool {
+        let mut st = self.state.write();
+        if pos > st.seen {
+            st.seen = pos;
+        }
+        if pos <= st.head {
+            return false;
+        }
+        st.head = pos;
         let mut touched = vec![];
-        for (rel, c) in changes {
-            if let Some(log) = st.logs.get_mut(&rel) {
+        for (id, c) in changes {
+            if let Some(log) = st.logs.get_mut(&id) {
                 log.changes.push(Arc::new(c));
-                if touched.last() != Some(&rel) {
-                    touched.push(rel);
-                }
+                touched.push(id);
             }
         }
         touched.sort_unstable();
         touched.dedup();
-        for rel in &touched {
-            let log = &st.logs[rel];
-            log.version.send_modify(|v| *v += 1);
+        for id in &touched {
+            st.logs[id].version.send_modify(|v| *v += 1);
         }
-        touched.len().max(1)
+        drop(st);
+        if self.failing.swap(false, Ordering::Relaxed) {
+            info!("replicating again");
+        }
+        true
     }
 
-    /// Drops changes older than KEEP (or past MAX_CHANGES) and returns the position Postgres may forget up to.
-    fn prune_and_ack(&self, open_tx: Option<u64>) -> u64 {
+    /// Drops changes older than KEEP (or past MAX_CHANGES) and returns the position the database may forget up
+    /// to: before the oldest change kept, and before `open` (a transaction still being read).
+    pub fn prune(&self, open: Option<u64>) -> u64 {
         let mut st = self.state.write();
         let old = Instant::now().checked_sub(self.cfg.keep);
         for log in st.logs.values_mut() {
@@ -446,18 +298,18 @@ impl Engine {
             let mut n = 0;
             while n < c.len() && (old.is_some_and(|o| c[n].at < o) || c.len() - n > self.cfg.max_changes) {
                 // A transaction goes as a whole: an offset inside it would otherwise look resumable.
-                let lsn = c[n].pos.0;
-                while n < c.len() && c[n].pos.0 == lsn {
+                let p = c[n].pos.0;
+                while n < c.len() && c[n].pos.0 == p {
                     n += 1;
                 }
-                log.floor = (lsn, LAST);
+                log.floor = (p, LAST);
             }
             if n > 0 {
                 log.changes.drain(..n);
             }
         }
-        let mut ack = match open_tx {
-            Some(lsn) => lsn - 1,
+        let mut ack = match open {
+            Some(p) => p - 1,
             None => st.seen.max(st.head),
         };
         for log in st.logs.values() {
@@ -466,51 +318,5 @@ impl Engine {
             }
         }
         ack
-    }
-}
-
-fn change(lsn: u64, xid: u32, i: usize, op: Op, new: Option<Row>, old: Option<Row>) -> Change {
-    Change {
-        pos: (lsn, i as u32),
-        xid,
-        op,
-        new,
-        old,
-        at: Instant::now(),
-    }
-}
-
-/// Values from the WAL as JSON, as `to_jsonb` gives them on a first load (with TimeZone=UTC), so a row looks
-/// the same whichever way it reached the client.
-fn values(rel: &Relation, row: TextRow) -> Row {
-    let mut out = Map::with_capacity(row.len());
-    for (name, v) in row {
-        let ty = rel.columns.iter().find(|c| c.name == name).map_or(0, |c| c.type_oid);
-        out.insert(name, v.map_or(Value::Null, |s| typed(ty, s)));
-    }
-    out
-}
-
-pub fn typed(type_oid: u32, s: String) -> Value {
-    let number = |s: String| serde_json::from_str::<serde_json::Number>(&s).map(Value::Number).unwrap_or(Value::String(s));
-    match type_oid {
-        // int2, int4, int8, oid, float4, float8, numeric; NaN and Infinity stay strings, as in to_jsonb.
-        20 | 21 | 23 | 26 | 700 | 701 | 1700 => number(s),
-        16 => Value::Bool(s == "t"),
-        114 | 3802 => serde_json::from_str(&s).unwrap_or(Value::String(s)),
-        // timestamp: `2026-01-02 03:04:05` → `2026-01-02T03:04:05`
-        1114 => Value::String(s.replacen(' ', "T", 1)),
-        // timestamptz: also `+00` → `+00:00`
-        1184 => {
-            let mut t = s.replacen(' ', "T", 1);
-            let tz = t.rfind(['+', '-']).filter(|&i| i > 10);
-            if let Some(i) = tz {
-                if t.len() - i == 3 {
-                    t.push_str(":00");
-                }
-            }
-            Value::String(t)
-        }
-        _ => Value::String(s),
     }
 }

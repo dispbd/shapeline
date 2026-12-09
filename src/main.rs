@@ -1,9 +1,12 @@
-//! shapeline: a Postgres sync service that speaks Electric's shape protocol.
+//! shapeline: a sync service that speaks Electric's shape protocol, over Postgres or MongoDB.
 
 mod engine;
+mod mongo;
 mod pgoutput;
+mod postgres;
 mod predicate;
 mod shape;
+mod source;
 mod sql;
 
 use std::str::FromStr;
@@ -33,6 +36,9 @@ pub struct Config {
     /// When set, every request must carry `secret=<this>`.
     pub secret: Option<String>,
     pub pool_size: usize,
+    /// MongoDB: how rules with `$inSelect` follow the collections they read: `index` (in the service) or
+    /// `lookup` (MongoDB's `$lookup` on each batch, and a reload when a row they read changes).
+    pub subqueries: String,
 }
 
 fn env<T: FromStr>(name: &str, default: T) -> Result<T> {
@@ -46,7 +52,8 @@ impl Config {
     fn from_env() -> Result<Config> {
         let name_ok = |s: &str| !s.is_empty() && s.len() <= 63 && s.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_');
         let cfg = Config {
-            database_url: std::env::var("DATABASE_URL").context("set DATABASE_URL, e.g. postgres://postgres:postgres@localhost:5432/app")?,
+            database_url: std::env::var("DATABASE_URL")
+                .context("set DATABASE_URL, e.g. postgres://postgres:postgres@localhost:5432/app or mongodb://localhost:27017/app")?,
             port: env("PORT", 3100)?,
             slot: env("SLOT", "shapeline".to_string())?,
             publication: env("PUBLICATION", "shapeline".to_string())?,
@@ -56,7 +63,13 @@ impl Config {
             long_poll: Duration::from_millis(env("LONG_POLL_MS", 20_000)?),
             secret: std::env::var("SECRET").ok().filter(|s| !s.is_empty()),
             pool_size: env("POOL_SIZE", 16)?,
+            subqueries: env("SUBQUERIES", "index".to_string())?,
         };
+        anyhow::ensure!(
+            matches!(cfg.subqueries.as_str(), "index" | "lookup"),
+            "SUBQUERIES={:?} must be index or lookup",
+            cfg.subqueries
+        );
         for (what, v) in [("SLOT", &cfg.slot), ("PUBLICATION", &cfg.publication)] {
             anyhow::ensure!(name_ok(v), "{what}={v:?} must be lowercase letters, digits and _ (at most 63)");
         }
@@ -70,14 +83,14 @@ async fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
     let cfg = Config::from_env()?;
-    let mut pg: tokio_postgres::Config = cfg.database_url.parse().context("DATABASE_URL is not a Postgres URL")?;
-    // The same text formats as the replication stream, so first loads and changes give the same JSON.
-    pg.options("-c DateStyle=ISO -c TimeZone=UTC -c extra_float_digits=1");
-    let manager = deadpool_postgres::Manager::new(pg, tokio_postgres::NoTls);
-    let pool = deadpool_postgres::Pool::builder(manager).max_size(cfg.pool_size).build()?;
     let port = cfg.port;
-    let engine = engine::Engine::new(cfg, pool);
-    engine.prepare().await?;
+    let source: std::sync::Arc<dyn source::Source> = if cfg.database_url.starts_with("mongodb://") || cfg.database_url.starts_with("mongodb+srv://") {
+        mongo::Mongo::new(cfg.clone()).await?
+    } else {
+        postgres::Postgres::new(cfg.clone())?
+    };
+    source.prepare().await?;
+    let engine = engine::Engine::new(cfg, source);
     tokio::spawn(engine.clone().replicate());
 
     let cors = |res: axum::response::Response| async move {
