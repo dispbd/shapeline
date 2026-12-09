@@ -1,6 +1,7 @@
 # shapeline
 
-A small Postgres sync service in Rust. It reads the write-ahead log through logical replication and serves
+A small sync service in Rust for Postgres and MongoDB. From Postgres it reads the write-ahead log through
+logical replication (from MongoDB, a change stream: see [docs/mongodb.md](docs/mongodb.md)) and serves
 **shapes** (the rows of one table that match a condition) to clients over HTTP, in the
 [Electric](https://electric-sql.com) shape protocol. Electric's clients, and anything built on them, work
 against it unchanged.
@@ -56,6 +57,11 @@ curl 'http://localhost:3100/v1/shape?table=todos&where="owner"=$1&params[1]=ann&
 | `MAX_CHANGES` | `100000` | Changes kept per table |
 | `LONG_POLL_MS` | `20000` | How long a live request waits for a change |
 | `SECRET` | | When set, every request must carry `secret=<value>` |
+| `SUBQUERIES` | `index` | MongoDB only: how `$inSelect` rules are followed, `index` or `lookup` ([docs/mongodb.md](docs/mongodb.md)) |
+
+A `mongodb://` or `mongodb+srv://` `DATABASE_URL` serves shapes from MongoDB: `where` is then a query filter in
+JSON, and rules that read other collections use `$inSelect`. See [docs/mongodb.md](docs/mongodb.md), with a
+benchmark of keeping subquery values in Rust against MongoDB's `$lookup`.
 
 ## Protocol
 

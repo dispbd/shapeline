@@ -3,6 +3,7 @@
 //! One extension: `deps`, a JSON list of `{ "table", "where", "params" }`. Each names another table that the
 //! shape's `where` reads in a subquery, with the condition that picks the rows it reads. When such a row
 //! changes, clients of the shape load it again, so a rule like "todos of the lists I'm a member of" stays right.
+//! (A MongoDB source finds these in the condition itself, and may follow them without a reload: see `mongo`.)
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,9 +21,9 @@ use serde_json::{json, Value};
 use std::time::Instant;
 use tokio::sync::watch;
 
-use crate::engine::{offset_of, parse_offset, Change, Engine, Op, Pos, Row, Tracked, LAST};
-use crate::predicate::{self, Predicate};
-use crate::sql::{hash, inline_params, parse_columns, qualified_table};
+use crate::engine::{offset_of, parse_offset, Change, Engine, Op, Pos, Row, Tracked};
+use crate::source::{Evaluated, Indexed, Matcher};
+use crate::sql::{hash, parse_columns};
 
 /// Changes per response; a full page means more are waiting.
 const PAGE: usize = 1000;
@@ -39,7 +40,8 @@ struct Dep {
 struct Request {
     table: String,
     columns: Option<Vec<String>>,
-    where_sql: String,
+    where_: String,
+    params: Vec<String>,
     deps: Vec<Dep>,
     offset: String,
     handle: Option<String>,
@@ -59,7 +61,6 @@ fn parse(q: &[(String, String)]) -> Result<Request> {
     }
     params.sort();
     let params: Vec<String> = params.into_iter().map(|(_, v)| v).collect();
-    let where_sql = inline_params(get("where").unwrap_or(""), &params)?;
     let deps: Vec<Dep> = get("deps")
         .map(serde_json::from_str)
         .transpose()
@@ -68,7 +69,8 @@ fn parse(q: &[(String, String)]) -> Result<Request> {
     Ok(Request {
         table,
         columns,
-        where_sql,
+        where_: get("where").unwrap_or("").to_owned(),
+        params,
         deps,
         offset: get("offset").unwrap_or("-1").to_owned(),
         handle: get("handle").map(str::to_owned),
@@ -77,17 +79,8 @@ fn parse(q: &[(String, String)]) -> Result<Request> {
     })
 }
 
-#[derive(Debug, Clone)]
-struct Evaluated {
-    i: usize,
-    new_in: bool,
-    old_in: bool,
-    new_row: Option<Row>,
-    old_row: Option<Row>,
-}
-
-/// A condition compiled for evaluation here, or `None` where Postgres must evaluate it.
-type Compiled = Option<Arc<Predicate>>;
+/// A condition compiled for evaluation here, or `None` where the database must evaluate it.
+type Compiled = Option<Arc<dyn Matcher>>;
 
 type EvalFuture = Shared<BoxFuture<'static, Result<Arc<Vec<Evaluated>>, Arc<anyhow::Error>>>>;
 
@@ -96,9 +89,10 @@ pub struct Shapes {
     evaluations: Mutex<HashMap<String, EvalFuture>>,
     /// Shape logs by handle base.
     logs: Mutex<HashMap<String, Arc<ShapeLog>>>,
-    /// Conditions compiled for evaluation here, by table and condition; `None` where Postgres must evaluate.
+    /// Conditions compiled for evaluation here, by table and condition; `None` where the database must evaluate.
     predicates: Mutex<HashMap<(u32, String), Compiled>>,
     loads: AtomicU64,
+    router: Arc<crate::route::Router>,
 }
 
 impl Shapes {
@@ -107,6 +101,7 @@ impl Shapes {
             engine,
             logs: Default::default(),
             evaluations: Default::default(),
+            router: Default::default(),
             predicates: Default::default(),
             loads: AtomicU64::new(0),
         })
@@ -173,36 +168,28 @@ fn message(key_prefix: &str, pk: &[String], op: &str, value: Row, xid: Option<u3
     json!({ "key": key, "value": Value::Object(value), "headers": headers })
 }
 
-/// The requested columns of `row`, in order; the primary key is always sent, since clients identify rows by it.
-fn project(mut row: Row, columns: &[String]) -> Row {
-    columns.iter().map(|c| (c.clone(), row.remove(c).unwrap_or(Value::Null))).collect()
+/// The requested columns of `row`, in order (all of a document's fields when `None`); the primary key is always
+/// among them, since clients identify rows by it.
+fn project(mut row: Row, columns: &Option<Vec<String>>) -> Row {
+    match columns {
+        Some(columns) => columns.iter().map(|c| (c.clone(), row.remove(c).unwrap_or(Value::Null))).collect(),
+        None => row,
+    }
+}
+
+/// An update of a row the client has: its key and the columns that changed, which clients merge into the row.
+fn changed_only(mut row: Row, pk: &[String], changed: &[String], columns: &Option<Vec<String>>) -> Row {
+    let mut out = Row::new();
+    for c in pk.iter().chain(changed) {
+        if columns.as_ref().is_none_or(|cols| cols.contains(c)) || pk.contains(c) {
+            out.insert(c.clone(), row.remove(c).unwrap_or(Value::Null));
+        }
+    }
+    out
 }
 
 fn up_to_date() -> Value {
     json!({ "headers": { "control": "up-to-date" } })
-}
-
-/// The search path for a table outside `public`, so a subquery's unqualified table resolves next to it.
-fn search_path(schema: &str) -> Option<String> {
-    (schema != "public").then(|| format!("{}, public", crate::sql::ident(schema)))
-}
-
-/// Is the transaction `xid` (32 bits, from the WAL) missing from the snapshot `xmin:xmax:xip,...`?
-fn invisible(snapshot: &str, xid: u32) -> bool {
-    let mut parts = snapshot.split(':');
-    let (Some(xmin), Some(xmax), xip) = (parts.next(), parts.next(), parts.next()) else {
-        return false;
-    };
-    let (Ok(xmin), Ok(xmax)) = (xmin.parse::<i64>(), xmax.parse::<i64>()) else {
-        return false;
-    };
-    // Extend the 32-bit xid to the snapshot's epoch.
-    let diff = xid.wrapping_sub(xmax as u32) as i32 as i64;
-    let full = xmax + diff;
-    if full < xmin {
-        return false;
-    }
-    full >= xmax || xip.is_some_and(|l| l.split(',').any(|x| x.parse() == Ok(full)))
 }
 
 pub async fn handle(State(s): State<Arc<Shapes>>, Query(q): Query<Vec<(String, String)>>) -> Response {
@@ -225,89 +212,55 @@ async fn serve(s: &Arc<Shapes>, q: &[(String, String)]) -> Result<Response> {
     if tokio::time::timeout(Duration::from_secs(30), ready.wait_for(|r| *r)).await.is_err() {
         return Ok(error(StatusCode::SERVICE_UNAVAILABLE, "the replication stream is starting"));
     }
-    let table = engine.track(&qualified_table(&req.table)?).await?;
+    let source = &engine.source;
+    let table = engine.track(&source.table_name(&req.table)?).await?;
+    let cond = source.condition(&req.where_, &req.params)?;
     let mut deps = vec![];
     for d in &req.deps {
-        deps.push((engine.track(&qualified_table(&d.table)?).await?, inline_params(&d.where_, &d.params)?));
+        deps.push((engine.track(&source.table_name(&d.table)?).await?, source.condition(&d.where_, &d.params)?));
+    }
+    for (t, w) in source.implicit_deps(&cond)? {
+        deps.push((engine.track(&source.table_name(&t)?).await?, w));
     }
 
-    let system = engine.system_id.read().clone();
-    let deps_key: Vec<String> = deps.iter().map(|(t, w)| format!("{}|{}", t.sql_name, w)).collect();
+    let system = source.system_id();
+    let deps_key: Vec<String> = deps.iter().map(|(t, w)| format!("{}|{}", t.name, w)).collect();
     let base = format!(
         "r-{}",
-        hash(&format!(
-            "{system}|{}|{:?}|{}|{}",
-            table.sql_name,
-            req.columns,
-            req.where_sql,
-            deps_key.join("|")
-        ))
+        hash(&format!("{system}|{}|{:?}|{}|{}", table.name, req.columns, cond, deps_key.join("|")))
     );
     let fresh = || format!("{base}-{:x}", s.loads.fetch_add(1, Ordering::Relaxed) ^ (std::process::id() as u64) << 40);
     let refetch = || {
         tracing::debug!(table = %req.table, offset = %req.offset, "must-refetch");
         reply(&fresh(), json!([{ "headers": { "control": "must-refetch" } }]), &[], StatusCode::CONFLICT)
     };
-    let key_prefix = table.sql_name.clone();
+    let key_prefix = table.name.clone();
     let pk = &table.pk;
-    let mut columns: Vec<String> = req.columns.clone().unwrap_or_else(|| table.columns.clone());
-    for c in &columns {
-        anyhow::ensure!(table.columns.contains(c), "{} has no column {c:?}", req.table);
-    }
-    for k in pk.iter().rev() {
-        if !columns.contains(k) {
-            columns.insert(0, k.clone());
+    let columns: Option<Vec<String>> = match (&req.columns, table.schemaless()) {
+        (None, true) => None,
+        (asked, _) => {
+            let mut columns = asked.clone().unwrap_or_else(|| table.columns.clone());
+            if !table.schemaless() {
+                for c in &columns {
+                    anyhow::ensure!(table.columns.contains(c), "{} has no column {c:?}", req.table);
+                }
+            }
+            for k in pk.iter().rev() {
+                if !columns.contains(k) {
+                    columns.insert(0, k.clone());
+                }
+            }
+            Some(columns)
         }
-    }
+    };
     let columns = &columns;
 
     // ---- first load ----
     if req.offset == "-1" {
         tracing::debug!(table = %req.table, "first load");
-        let mut pos: Pos = engine.with_log(table.oid, |_, head| (head, LAST));
-        let mut db = engine.pool.get().await?;
-        let tx = db
-            .build_transaction()
-            .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
-            .read_only(true)
-            .start()
-            .await?;
-        if let Some(path) = search_path(&table.schema) {
-            tx.batch_execute(&format!("set local search_path = {path}")).await?;
-        }
-        let snapshot: String = tx.query_one("select pg_current_snapshot()::text", &[]).await?.get(0);
-        let wh = if req.where_sql.is_empty() {
-            String::new()
-        } else {
-            format!(" where {}", req.where_sql)
-        };
-        let rows = tx.query(&format!("select to_jsonb(t)::text from {} t{wh}", table.sql_name), &[]).await?;
-        tx.commit().await?;
-        // A transaction already in the log but not in the snapshot (it committed while the snapshot was taken)
-        // must still reach this client: start before it. Later ones are sent again, which is harmless. The scan
-        // can't stop at the first visible one: transactions become visible in proc array order, not commit order.
-        let start = pos;
-        for oid in std::iter::once(table.oid).chain(deps.iter().map(|(t, _)| t.oid)) {
-            engine.with_log(oid, |log, _| {
-                let mut last = u64::MAX;
-                for c in &log.changes {
-                    if c.pos > start {
-                        break;
-                    }
-                    if c.pos.0 == last {
-                        continue;
-                    }
-                    last = c.pos.0;
-                    if invisible(&snapshot, c.xid) {
-                        pos = pos.min((last - 1, LAST));
-                        break;
-                    }
-                }
-            });
-        }
+        let (rows, pos) = source.first_load(engine, &table, &cond, &deps).await?;
         let mut body = Vec::with_capacity(rows.len() + 1);
-        for r in rows {
-            let row: Row = serde_json::from_str(r.get::<_, &str>(0))?;
+        for row in rows {
             body.push(message(&key_prefix, pk, "insert", project(row, columns), None));
         }
         body.push(up_to_date());
@@ -331,34 +284,42 @@ async fn serve(s: &Arc<Shapes>, q: &[(String, String)]) -> Result<Response> {
     let Some(offset) = parse_offset(&req.offset) else {
         return Ok(error(StatusCode::BAD_REQUEST, format!("bad offset {:?}", req.offset)));
     };
-    let oids: Vec<u32> = std::iter::once(table.oid).chain(deps.iter().map(|(t, _)| t.oid)).collect();
+    let oids: Vec<u32> = std::iter::once(table.id).chain(deps.iter().map(|(t, _)| t.id)).collect();
     // Older than what is kept (or from before a lost slot): start over.
     if oids.iter().any(|&o| engine.with_log(o, |log, _| log.floor > offset)) {
         return Ok(refetch());
     }
-    let log = {
-        let mut logs = s.logs.lock();
-        match logs.get(&base) {
-            Some(log) => log.clone(),
-            None => {
-                let log = Arc::new(ShapeLog {
-                    table: table.clone(),
-                    where_sql: req.where_sql.clone(),
-                    columns: columns.clone(),
-                    deps: deps.clone(),
-                    update: Default::default(),
-                    changed: watch::Sender::new(0),
-                    data: RwLock::new(ShapeData {
-                        start: offset,
-                        done: offset,
-                        entries: vec![],
-                        refetch: None,
-                        used: Instant::now(),
-                    }),
-                });
-                logs.insert(base.clone(), log.clone());
-                tokio::spawn(follow(s.clone(), Arc::downgrade(&log), oids.clone()));
-                log
+    let existing = s.logs.lock().get(&base).cloned();
+    let log = match existing {
+        Some(log) => log,
+        None => {
+            // Prepared outside the lock: an indexed rule loads what it reads from the database.
+            let indexed = source.indexed(engine, &table, &cond, offset).await?;
+            let mut logs = s.logs.lock();
+            match logs.get(&base) {
+                Some(log) => log.clone(),
+                None => {
+                    let log = Arc::new(ShapeLog {
+                        table: table.clone(),
+                        where_sql: cond.clone(),
+                        indexed,
+                        columns: columns.clone(),
+                        deps: deps.clone(),
+                        update: Default::default(),
+                        changed: watch::Sender::new(0),
+                        wake: Default::default(),
+                        data: RwLock::new(ShapeData {
+                            start: offset,
+                            done: offset,
+                            entries: vec![],
+                            refetch: None,
+                            used: Instant::now(),
+                        }),
+                    });
+                    logs.insert(base.clone(), log.clone());
+                    tokio::spawn(follow(s.clone(), Arc::downgrade(&log), oids.clone()));
+                    log
+                }
             }
         }
     };
@@ -379,7 +340,12 @@ async fn serve(s: &Arc<Shapes>, q: &[(String, String)]) -> Result<Response> {
                 if from == d.entries.len() && req.live && tokio::time::Instant::now() < deadline {
                     Some(None)
                 } else {
-                    let page = &d.entries[from..d.entries.len().min(from + PAGE)];
+                    // A page never ends inside a position: an offset there would skip the rest of it.
+                    let mut end = d.entries.len().min(from + PAGE);
+                    while end < d.entries.len() && end > from && d.entries[end].0 == d.entries[end - 1].0 {
+                        end += 1;
+                    }
+                    let page = &d.entries[from..end];
                     let caught_up = from + page.len() == d.entries.len();
                     // Caught up: the client is at the head, so a quiet table never falls behind what is kept.
                     let next = if caught_up {
@@ -433,12 +399,16 @@ async fn serve(s: &Arc<Shapes>, q: &[(String, String)]) -> Result<Response> {
 pub struct ShapeLog {
     table: Tracked,
     where_sql: String,
-    columns: Vec<String>,
+    /// Computes the messages itself, where the source keeps what the rule reads (see `source::Indexed`).
+    indexed: Option<Arc<dyn Indexed>>,
+    columns: Option<Vec<String>>,
     deps: Vec<(Tracked, String)>,
     /// Held while the log is brought up to date, so clients that wake together evaluate the changes once.
     update: tokio::sync::Mutex<()>,
     /// Bumped when `entries` or `refetch` change: what live clients of the shape wait on.
     changed: watch::Sender<u64>,
+    /// Wakes the log's task for a change that may concern it, when the router knows (see `route`).
+    wake: Arc<tokio::sync::Notify>,
     data: RwLock<ShapeData>,
 }
 
@@ -463,16 +433,22 @@ impl ShapeLog {
         self.advance(s, Some(offset)).await.map(|_| ())
     }
 
+    /// Identifies the log in the router.
+    fn id(&self) -> usize {
+        self as *const Self as usize
+    }
+
     /// Adds the messages of new changes, and of changes from `offset` on when given. Says whether a client
     /// waiting at the head has something new.
     async fn advance(&self, s: &Arc<Shapes>, offset: Option<Pos>) -> Result<bool> {
         let engine = &s.engine;
-        let head = engine.with_log(self.table.oid, |_, head| (head, LAST));
+        let routed = self.indexed.is_some() && s.router.routed(self.table.id, self.id());
+        let head = engine.with_log(self.table.id, |_, head| head);
         {
             let mut d = self.data.write();
             let offset = offset.unwrap_or(d.start);
             // What the table's log no longer has goes here too.
-            let floor = engine.with_log(self.table.oid, |log, _| log.floor);
+            let floor = engine.with_log(self.table.id, |log, _| log.floor);
             if d.start < floor {
                 let keep = d.entries.partition_point(|(p, _)| *p <= floor);
                 d.entries.drain(..keep);
@@ -491,19 +467,30 @@ impl ShapeLog {
         let offset = offset.unwrap_or(start);
         let mut news = false;
         if offset < start {
-            let (entries, refetch) = self.evaluate(s, offset, start).await?;
+            let (entries, refetch) = self.evaluate(s, offset, start, None).await?;
             let mut d = self.data.write();
             d.entries.splice(0..0, entries);
             d.start = offset;
             d.refetch = d.refetch.max(refetch);
         }
+        // A routed shape gets the changes of its table that may concern it, up to where they were dispatched.
+        let (head, hits) = match routed.then(|| s.router.take(engine, self.table.id, self.id())).flatten() {
+            Some((at, hits)) => (at, Some(hits)),
+            None => (head, None),
+        };
         if done < head {
-            let (entries, refetch) = self.evaluate(s, done, head).await?;
+            let (entries, refetch) = self.evaluate(s, done, head, hits).await?;
             let mut d = self.data.write();
             news = !entries.is_empty() || refetch.is_some();
             d.entries.extend(entries);
             d.done = head;
             d.refetch = d.refetch.max(refetch);
+        }
+        // Registered (again) before the next update, with the values as of `done`: no change in between goes
+        // unrouted.
+        if let Some(r) = self.indexed.as_ref().and_then(|i| i.route()) {
+            let done = self.data.read().done;
+            s.router.register(engine, self.table.id, self.id(), r, &self.wake, done);
         }
         if news {
             self.changed.send_modify(|v| *v += 1);
@@ -512,15 +499,32 @@ impl ShapeLog {
     }
 
     /// The messages for the changes in (from, to], and the last change that makes clients load again.
-    async fn evaluate(&self, s: &Arc<Shapes>, from: Pos, to: Pos) -> Result<(Vec<(Pos, Arc<[u8]>)>, Option<Pos>)> {
+    async fn evaluate(&self, s: &Arc<Shapes>, from: Pos, to: Pos, hits: Option<Vec<Arc<Change>>>) -> Result<(Vec<(Pos, Arc<[u8]>)>, Option<Pos>)> {
         let engine = &s.engine;
-        let range = |oid| engine.with_log(oid, |log, _| between(&log.changes, from, to));
+        if let Some(ix) = &self.indexed {
+            let out = ix.evaluate(engine, from, to, hits).await?;
+            let mut entries = vec![];
+            for (c, new_in, old_in) in &out.changes {
+                if let Some(m) = self.message_for(c, *new_in, *old_in, c.new.clone(), c.old.clone()) {
+                    entries.push((c.pos, m));
+                }
+            }
+            for (pos, entered, row) in out.moves {
+                let op = if entered { "insert" } else { "delete" };
+                let m = message(&self.table.name, &self.table.pk, op, project(row, &self.columns), None);
+                entries.push((pos, Arc::from(serde_json::to_vec(&m)?)));
+            }
+            // By position; at one position, the rows a change moved come after the change's own message.
+            entries.sort_by_key(|(p, _)| *p);
+            return Ok((entries, out.refetch));
+        }
+        let range = |id| engine.with_log(id, |log, _| between(&log.changes, from, to));
         let mut refetch = None;
         // A row that a subquery of the rule reads changed in a way that matters: the shape's rows may differ now.
         for (dep, where_sql) in &self.deps {
-            let changes = range(dep.oid);
+            let changes = range(dep.id);
             for chunk in changes.chunks(PAGE) {
-                for e in evaluate(s, dep, where_sql, chunk).await?.iter() {
+                for e in evaluate(s, dep, where_sql, chunk, to).await?.iter() {
                     let c = &chunk[e.i];
                     if c.op == Op::Truncate || e.new_in || e.old_in {
                         refetch = refetch.max(Some(c.pos));
@@ -528,37 +532,49 @@ impl ShapeLog {
                 }
             }
         }
-        let changes = range(self.table.oid);
+        let changes = range(self.table.id);
         let mut entries = vec![];
         for chunk in changes.chunks(PAGE) {
             if let Some(t) = chunk.iter().rev().find(|c| c.op == Op::Truncate) {
                 refetch = refetch.max(Some(t.pos));
             }
-            for e in evaluate(s, &self.table, &self.where_sql, chunk).await?.iter() {
+            for e in evaluate(s, &self.table, &self.where_sql, chunk, to).await?.iter() {
                 let c = &chunk[e.i];
-                if c.op == Op::Truncate {
-                    continue;
+                if let Some(m) = self.message_for(c, e.new_in, e.old_in, e.new_row.clone(), e.old_row.clone()) {
+                    entries.push((c.pos, m));
                 }
-                let old_in = if c.op == Op::Update && c.old.is_none() { true } else { e.old_in };
-                let m = if e.new_in {
-                    let op = if c.op == Op::Update && old_in { "update" } else { "insert" };
-                    message(
-                        &self.table.sql_name,
-                        &self.table.pk,
-                        op,
-                        project(e.new_row.clone().unwrap_or_default(), &self.columns),
-                        Some(c.xid),
-                    )
-                } else if old_in && (c.old.is_some() || c.new.is_some()) {
-                    let row = e.old_row.clone().or_else(|| e.new_row.clone()).unwrap_or_default();
-                    message(&self.table.sql_name, &self.table.pk, "delete", project(row, &self.columns), Some(c.xid))
-                } else {
-                    continue;
-                };
-                entries.push((c.pos, Arc::from(serde_json::to_vec(&m)?)));
             }
         }
         Ok((entries, refetch))
+    }
+
+    /// The message a change makes for this shape's clients, if any.
+    fn message_for(&self, c: &Change, new_in: bool, old_in: bool, new_row: Option<Row>, old_row: Option<Row>) -> Option<Arc<[u8]>> {
+        if c.op == Op::Truncate {
+            return None;
+        }
+        let xid = (c.xid != 0).then_some(c.xid);
+        let (name, pk) = (&self.table.name, &self.table.pk);
+        let old_in = if c.op == Op::Update && c.old.is_none() { true } else { old_in };
+        let m = if new_in {
+            let row = new_row.unwrap_or_default();
+            if c.op == Op::Update && old_in {
+                // Where the source says which fields changed, only those go: clients merge them into the row.
+                let row = match &c.changed {
+                    Some(changed) => changed_only(row, pk, changed, &self.columns),
+                    None => project(row, &self.columns),
+                };
+                message(name, pk, "update", row, xid)
+            } else {
+                message(name, pk, "insert", project(row, &self.columns), xid)
+            }
+        } else if old_in && (c.old.is_some() || c.new.is_some()) {
+            let row = old_row.or(new_row).unwrap_or_default();
+            message(name, pk, "delete", project(row, &self.columns), xid)
+        } else {
+            return None;
+        };
+        serde_json::to_vec(&m).ok().map(Arc::from)
     }
 }
 
@@ -585,20 +601,38 @@ fn reply_bytes(handle: &str, body: Vec<u8>, headers: &[(&'static str, String)], 
 /// its live clients only when the batch has messages for them.
 async fn follow(s: Arc<Shapes>, log: std::sync::Weak<ShapeLog>, oids: Vec<u32>) {
     let mut versions: Vec<watch::Receiver<u64>> = oids.iter().map(|&o| s.engine.with_log(o, |l, _| l.version.subscribe())).collect();
+    let (table, id) = (oids[0], log.as_ptr() as usize);
     loop {
         // Subscribed first, then brought up to date, so a commit in between isn't missed.
-        let Some(l) = log.upgrade() else { return };
+        let Some(l) = log.upgrade() else { break };
         if let Err(e) = l.advance(&s, None).await {
             tracing::warn!("shape log update failed: {e:#}");
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
+        // A routed shape wakes for its own table only when the router has a change for it.
+        let routed = s.router.routed(table, id);
+        let wake = l.wake.clone();
         drop(l);
-        let waits = versions.iter_mut().map(|v| v.changed().boxed());
+        let mut waits: Vec<BoxFuture<'_, bool>> = versions
+            .iter_mut()
+            .skip(usize::from(routed))
+            .map(|v| async { v.changed().await.is_err() }.boxed())
+            .collect();
+        if routed {
+            waits.push(
+                async move {
+                    wake.notified().await;
+                    false
+                }
+                .boxed(),
+            );
+        }
         // Wakes now and then to notice that the sweep dropped the log.
-        if let Ok((Err(_), _, _)) = tokio::time::timeout(Duration::from_secs(30), futures::future::select_all(waits)).await {
-            return;
+        if let Ok((true, _, _)) = tokio::time::timeout(Duration::from_secs(30), futures::future::select_all(waits)).await {
+            break;
         }
     }
+    s.router.unregister(table, id);
 }
 
 /// Drops the logs of shapes nobody asked for in a while.
@@ -609,14 +643,16 @@ pub async fn sweep(s: Arc<Shapes>) {
     }
 }
 
-/// Runs a shape's where on each change's old and new row, in Postgres, so it means exactly what the first load
-/// meant. Live clients of the same shape wake up together with the same changes: they share one query.
-async fn evaluate(s: &Arc<Shapes>, table: &Tracked, where_sql: &str, changes: &[Arc<Change>]) -> Result<Arc<Vec<Evaluated>>> {
+/// Evaluates a shape's condition on each change's old and new row: here when it compiles, otherwise in the
+/// database, so it means exactly what the first load meant. Live clients of the same shape wake up together with
+/// the same changes: they share one query.
+async fn evaluate(s: &Arc<Shapes>, table: &Tracked, cond: &str, changes: &[Arc<Change>], at: Pos) -> Result<Arc<Vec<Evaluated>>> {
+    let source = s.engine.source.clone();
     let compiled = s
         .predicates
         .lock()
-        .entry((table.oid, where_sql.to_owned()))
-        .or_insert_with(|| predicate::compile(where_sql, &table.types).map(Arc::new))
+        .entry((table.id, cond.to_owned()))
+        .or_insert_with(|| source.compile(table, cond))
         .clone();
     if let Some(p) = compiled {
         return Ok(Arc::new(
@@ -625,17 +661,17 @@ async fn evaluate(s: &Arc<Shapes>, table: &Tracked, where_sql: &str, changes: &[
                 .enumerate()
                 .map(|(i, c)| Evaluated {
                     i,
-                    new_in: c.new.as_ref().is_some_and(|r| p.matches(r)),
-                    old_in: c.old.as_ref().is_some_and(|r| p.matches(r)),
+                    new_in: p.matches(c, false),
+                    old_in: p.matches(c, true),
                     new_row: c.new.clone(),
                     old_row: c.old.clone(),
                 })
                 .collect(),
         ));
     }
-    let sql_name = &table.sql_name;
     let key = format!(
-        "{sql_name}\0{where_sql}\0{}\0{}\0{}",
+        "{}\0{cond}\0{}\0{}\0{}",
+        table.name,
         offset_of(changes[0].pos),
         offset_of(changes[changes.len() - 1].pos),
         changes.len()
@@ -645,21 +681,10 @@ async fn evaluate(s: &Arc<Shapes>, table: &Tracked, where_sql: &str, changes: &[
         if let Some(f) = evals.get(&key) {
             f.clone()
         } else {
-            let payload: Vec<Value> = changes.iter().enumerate().map(|(i, c)| json!({ "i": i, "new": c.new, "old": c.old })).collect();
-            let (pool, sql_name, path, cond) = (
-                s.engine.pool.clone(),
-                sql_name.to_owned(),
-                search_path(&table.schema),
-                if where_sql.is_empty() { "true".to_owned() } else { where_sql.to_owned() },
-            );
-            let f = async move {
-                evaluate_now(&pool, &sql_name, path, &cond, Value::Array(payload).to_string())
-                    .await
-                    .map(Arc::new)
-                    .map_err(Arc::new)
-            }
-            .boxed()
-            .shared();
+            let (table, cond, changes) = (table.clone(), cond.to_owned(), changes.to_vec());
+            let f = async move { source.evaluate(&table, &cond, &changes, at).await.map(Arc::new).map_err(Arc::new) }
+                .boxed()
+                .shared();
             evals.insert(key.clone(), f.clone());
             let s2 = s.clone();
             let k2 = key.clone();
@@ -673,54 +698,8 @@ async fn evaluate(s: &Arc<Shapes>, table: &Tracked, where_sql: &str, changes: &[
     fut.await.map_err(|e| anyhow::anyhow!("{e:#}"))
 }
 
-async fn evaluate_now(pool: &deadpool_postgres::Pool, sql_name: &str, path: Option<String>, cond: &str, payload: String) -> Result<Vec<Evaluated>> {
-    let record = |col: &str| format!("jsonb_populate_record(null::{sql_name}, x.{col})");
-    let sql = format!(
-        "select x.i,
-           (x.new is not null and exists (select 1 from {rn} where {cond})) as new_in,
-           (x.old is not null and exists (select 1 from {ro} where {cond})) as old_in,
-           case when x.new is not null then (select to_jsonb(r) from {rn} r)::text end as new_row,
-           case when x.old is not null then (select to_jsonb(r) from {ro} r)::text end as old_row
-         from jsonb_to_recordset($1::text::jsonb) as x(i int, new jsonb, old jsonb) order by x.i",
-        rn = record("new"),
-        ro = record("old"),
-    );
-    let mut db = pool.get().await?;
-    let rows = match path {
-        None => db.query(&sql, &[&payload]).await?,
-        Some(path) => {
-            let tx = db.build_transaction().read_only(true).start().await?;
-            tx.batch_execute(&format!("set local search_path = {path}")).await?;
-            let rows = tx.query(&sql, &[&payload]).await?;
-            tx.commit().await?;
-            rows
-        }
-    };
-    let parse = |s: Option<&str>| s.map(serde_json::from_str::<Row>).transpose();
-    rows.iter()
-        .map(|r| {
-            Ok(Evaluated {
-                i: r.get::<_, i32>(0) as usize,
-                new_in: r.get(1),
-                old_in: r.get(2),
-                new_row: parse(r.get(3))?,
-                old_row: parse(r.get(4))?,
-            })
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    #[test]
-    fn snapshot_visibility() {
-        assert!(!invisible("100:105:", 99));
-        assert!(invisible("100:105:", 105));
-        assert!(invisible("100:105:102", 102));
-        assert!(!invisible("100:105:102", 101));
-    }
 
     #[test]
     fn cursor_is_shared_by_clients_and_always_moves_on() {
