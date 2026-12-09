@@ -1,0 +1,109 @@
+# shapeline
+
+A small Postgres sync service in Rust. It reads the write-ahead log through logical replication and serves
+**shapes** (the rows of one table that match a condition) to clients over HTTP, in the
+[Electric](https://electric-sql.com) shape protocol. Electric's clients, and anything built on them, work
+against it unchanged.
+
+What it adds to that protocol: **rules that read other tables.** A shape like "the todos of the lists I'm a
+member of" is `list_id in (select list_id from members where user_id = $1)`. Electric doesn't follow the
+`members` table, so such a shape goes stale when a membership changes. shapeline is told which rows of
+`members` the rule reads (`deps`, below), notices when one of them changes, and has the shape's clients load it
+again.
+
+Status: proof of concept. It was written to answer one question for the [Bolide](https://github.com/dispbd/bolide)
+framework: is a sync engine in its own process, in Rust, worth having next to Electric and Bolide's in-app
+TypeScript engine? The benchmark below is the answer so far.
+
+## How it works
+
+```
+Postgres ──WAL (pgoutput)──▶ change log per table (memory) ──▶ shape log per shape ──▶ long-poll clients
+                                                                   ▲
+                                   condition evaluated once per shape, in Rust or in Postgres
+```
+
+- **One replication slot** for the whole service, however many app instances use it. Changes are kept per
+  table for `KEEP_SECONDS`; the slot is acknowledged only up to the oldest change kept, so a restart reads them
+  again from Postgres.
+- **A log per shape.** The first client of a shape (table, condition, columns) builds its log; every later
+  change is evaluated once for the shape, not once per client, and kept as serialized JSON. A long-poll answer
+  is a copy of bytes.
+- **Conditions are evaluated in the service** when they use the simple, safe part of SQL: `and`, `or`, `not`,
+  `=`, `<>`, `<`, `<=`, `>`, `>=`, `in (...)`, `is [not] null` on integers, floats, booleans, and equality on
+  text and uuid. Anything else (subqueries, functions, text ordering, which depends on the collation) is
+  evaluated by Postgres with `jsonb_populate_record`, so it means exactly what the first load meant.
+- **First loads** read a repeatable-read snapshot and start the client's offset before any transaction that
+  the snapshot didn't see yet, so no change slips between the load and the stream.
+- **Values** from the WAL are turned into JSON the way `to_jsonb` does (numbers, booleans, json, ISO
+  timestamps in UTC), so a row looks the same whether it came in a first load or a change.
+
+## Run it
+
+```bash
+# Postgres needs wal_level=logical.
+DATABASE_URL=postgres://postgres:postgres@localhost:5432/app cargo run --release
+curl 'http://localhost:3100/v1/shape?table=todos&where="owner"=$1&params[1]=ann&offset=-1'
+```
+
+| Variable | Default | |
+|---|---|---|
+| `DATABASE_URL` | (required) | The database; also used for the replication connection |
+| `PORT` | `3100` | |
+| `SLOT`, `PUBLICATION` | `shapeline` | Replication slot and publication names |
+| `INSTALL` | `true` | Create the publication, add tables and set `REPLICA IDENTITY FULL` as tables are asked for |
+| `KEEP_SECONDS` | `600` | How long changes are kept; a client further behind loads its shape again |
+| `MAX_CHANGES` | `100000` | Changes kept per table |
+| `LONG_POLL_MS` | `20000` | How long a live request waits for a change |
+| `SECRET` | | When set, every request must carry `secret=<value>` |
+
+## Protocol
+
+`GET /v1/shape` with Electric's parameters: `table`, `columns`, `where`, `params[n]`, `offset`, `handle`,
+`live`. One extension:
+
+`deps` — a JSON list of `{"table", "where", "params"}`: the other tables the condition reads, each with the
+condition that picks the rows it reads. For the todos example:
+
+```
+where   = "list_id" in (select m."list_id" from "members" m where m."user_id" = $1)
+deps    = [{"table": "members", "where": "\"user_id\" = $1", "params": ["ann"]}]
+```
+
+When a change to `members` matches its condition (before or after the change), clients of the shape get
+`409 must-refetch` and load it again. An unqualified table in a condition is looked up in the shape table's
+schema first.
+
+**Trust model.** Like Electric, shapeline takes the condition from the request, so it belongs behind your
+app, which decides the condition from the signed-in user and proxies the request. Never expose it to browsers
+directly; set `SECRET` so only your app can call it. A condition only ever runs inside a single `SELECT`
+(first loads in a read-only transaction), but it can still read any table the database user can.
+
+## Benchmark
+
+`bench/` is a load generator for anything that speaks the shape protocol, so the same scenarios run against
+shapeline and Electric. It runs outside the service: live clients follow 10 shapes (`owner = $1`), then it
+times how long a commit takes to reach every client of its shape, idle and while writers insert at a fixed
+rate.
+
+```bash
+cargo build --release --workspace
+RESTART='…' PIDOF='…' DATABASE_URL=… bench/run.sh NAME http://localhost:3100
+```
+
+Results are in [docs/benchmark.md](docs/benchmark.md). In short, on one 4-vCPU VM shared with Postgres and the
+load generator: a commit reaches 100 clients of a shape in about 21 ms on both services when idle; at 1000
+inserts/s, shapeline still delivers to 1000 clients in 85 ms (p50) with 47 MB of memory, while an untuned
+Electric fell seconds behind at 100 clients and used 300–470 MB.
+
+## Limits of the proof of concept
+
+- The change log is in memory: a restart replays what is kept from the slot, and a client further behind than
+  `KEEP_SECONDS` loads its shapes again. A log on disk is the next step.
+- One instance per slot; no cluster.
+- A table's columns are read once; restart after changing a synced table's columns.
+- No SSE, no CDN caching of shape logs, no compaction.
+
+## License
+
+Apache-2.0
