@@ -40,7 +40,15 @@ pub struct Computed {
 
 /// Evaluates one shape's rule over ranges of the change log, keeping what it needs between calls.
 pub trait Indexed: Send + Sync {
-    fn evaluate<'a>(&'a self, engine: &'a Arc<Engine>, from: Pos, to: Pos) -> BoxFuture<'a, Result<Computed>>;
+    /// Evaluates the changes in (from, to]. With `hits`, only those changes of the shape's own table can concern
+    /// it (see `route`); the source may still read the whole range.
+    fn evaluate<'a>(&'a self, engine: &'a Arc<Engine>, from: Pos, to: Pos, hits: Option<Vec<Arc<Change>>>) -> BoxFuture<'a, Result<Computed>>;
+
+    /// The values the shape's rows must have in a field, as of the last evaluation, when the rule requires
+    /// that: the shape then wakes only for changes with those values (see `route`).
+    fn route(&self) -> Option<crate::route::Route> {
+        None
+    }
 }
 
 pub trait Source: Send + Sync + 'static {
@@ -78,6 +86,12 @@ pub trait Source: Send + Sync + 'static {
     /// A shape whose messages the source computes itself (see `Indexed`), or `None` for the general way.
     fn indexed<'a>(&'a self, _engine: &'a Arc<Engine>, _table: &'a Tracked, _cond: &'a str, _at: Pos) -> BoxFuture<'a, Result<Option<Arc<dyn Indexed>>>> {
         Box::pin(async { Ok(None) })
+    }
+
+    /// The values of `field` in a change's old and new row, hashed as `Indexed::route` hashes them; `None` when
+    /// the change concerns every shape of the table (a truncate).
+    fn route_keys(&self, _change: &Change, _field: &str) -> Option<Vec<u64>> {
+        None
     }
 
     /// Identifies the database, so a handle from another one (or a restored one) is never taken for ours.

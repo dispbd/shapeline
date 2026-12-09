@@ -36,7 +36,7 @@ async fn start(db: &str, port: u16, extra: &[(&str, &str)]) -> Service {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_shapeline"));
     cmd.env("DATABASE_URL", db_url(db))
         .env("PORT", port.to_string())
-        .env("RUST_LOG", "warn")
+        .env("RUST_LOG", std::env::var("TEST_LOG").unwrap_or("warn".into()))
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
     for (k, v) in extra {

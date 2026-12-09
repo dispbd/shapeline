@@ -92,6 +92,7 @@ pub struct Shapes {
     /// Conditions compiled for evaluation here, by table and condition; `None` where the database must evaluate.
     predicates: Mutex<HashMap<(u32, String), Compiled>>,
     loads: AtomicU64,
+    router: Arc<crate::route::Router>,
 }
 
 impl Shapes {
@@ -100,6 +101,7 @@ impl Shapes {
             engine,
             logs: Default::default(),
             evaluations: Default::default(),
+            router: Default::default(),
             predicates: Default::default(),
             loads: AtomicU64::new(0),
         })
@@ -305,6 +307,7 @@ async fn serve(s: &Arc<Shapes>, q: &[(String, String)]) -> Result<Response> {
                         deps: deps.clone(),
                         update: Default::default(),
                         changed: watch::Sender::new(0),
+                        wake: Default::default(),
                         data: RwLock::new(ShapeData {
                             start: offset,
                             done: offset,
@@ -404,6 +407,8 @@ pub struct ShapeLog {
     update: tokio::sync::Mutex<()>,
     /// Bumped when `entries` or `refetch` change: what live clients of the shape wait on.
     changed: watch::Sender<u64>,
+    /// Wakes the log's task for a change that may concern it, when the router knows (see `route`).
+    wake: Arc<tokio::sync::Notify>,
     data: RwLock<ShapeData>,
 }
 
@@ -428,11 +433,17 @@ impl ShapeLog {
         self.advance(s, Some(offset)).await.map(|_| ())
     }
 
+    /// Identifies the log in the router.
+    fn id(&self) -> usize {
+        self as *const Self as usize
+    }
+
     /// Adds the messages of new changes, and of changes from `offset` on when given. Says whether a client
     /// waiting at the head has something new.
     async fn advance(&self, s: &Arc<Shapes>, offset: Option<Pos>) -> Result<bool> {
         let engine = &s.engine;
-        let head = engine.with_log(self.table.id, |_, head| (head, crate::engine::LAST));
+        let routed = self.indexed.is_some() && s.router.routed(self.table.id, self.id());
+        let head = engine.with_log(self.table.id, |_, head| head);
         {
             let mut d = self.data.write();
             let offset = offset.unwrap_or(d.start);
@@ -456,19 +467,30 @@ impl ShapeLog {
         let offset = offset.unwrap_or(start);
         let mut news = false;
         if offset < start {
-            let (entries, refetch) = self.evaluate(s, offset, start).await?;
+            let (entries, refetch) = self.evaluate(s, offset, start, None).await?;
             let mut d = self.data.write();
             d.entries.splice(0..0, entries);
             d.start = offset;
             d.refetch = d.refetch.max(refetch);
         }
+        // A routed shape gets the changes of its table that may concern it, up to where they were dispatched.
+        let (head, hits) = match routed.then(|| s.router.take(engine, self.table.id, self.id())).flatten() {
+            Some((at, hits)) => (at, Some(hits)),
+            None => (head, None),
+        };
         if done < head {
-            let (entries, refetch) = self.evaluate(s, done, head).await?;
+            let (entries, refetch) = self.evaluate(s, done, head, hits).await?;
             let mut d = self.data.write();
             news = !entries.is_empty() || refetch.is_some();
             d.entries.extend(entries);
             d.done = head;
             d.refetch = d.refetch.max(refetch);
+        }
+        // Registered (again) before the next update, with the values as of `done`: no change in between goes
+        // unrouted.
+        if let Some(r) = self.indexed.as_ref().and_then(|i| i.route()) {
+            let done = self.data.read().done;
+            s.router.register(engine, self.table.id, self.id(), r, &self.wake, done);
         }
         if news {
             self.changed.send_modify(|v| *v += 1);
@@ -477,10 +499,10 @@ impl ShapeLog {
     }
 
     /// The messages for the changes in (from, to], and the last change that makes clients load again.
-    async fn evaluate(&self, s: &Arc<Shapes>, from: Pos, to: Pos) -> Result<(Vec<(Pos, Arc<[u8]>)>, Option<Pos>)> {
+    async fn evaluate(&self, s: &Arc<Shapes>, from: Pos, to: Pos, hits: Option<Vec<Arc<Change>>>) -> Result<(Vec<(Pos, Arc<[u8]>)>, Option<Pos>)> {
         let engine = &s.engine;
         if let Some(ix) = &self.indexed {
-            let out = ix.evaluate(engine, from, to).await?;
+            let out = ix.evaluate(engine, from, to, hits).await?;
             let mut entries = vec![];
             for (c, new_in, old_in) in &out.changes {
                 if let Some(m) = self.message_for(c, *new_in, *old_in, c.new.clone(), c.old.clone()) {
@@ -579,20 +601,38 @@ fn reply_bytes(handle: &str, body: Vec<u8>, headers: &[(&'static str, String)], 
 /// its live clients only when the batch has messages for them.
 async fn follow(s: Arc<Shapes>, log: std::sync::Weak<ShapeLog>, oids: Vec<u32>) {
     let mut versions: Vec<watch::Receiver<u64>> = oids.iter().map(|&o| s.engine.with_log(o, |l, _| l.version.subscribe())).collect();
+    let (table, id) = (oids[0], log.as_ptr() as usize);
     loop {
         // Subscribed first, then brought up to date, so a commit in between isn't missed.
-        let Some(l) = log.upgrade() else { return };
+        let Some(l) = log.upgrade() else { break };
         if let Err(e) = l.advance(&s, None).await {
             tracing::warn!("shape log update failed: {e:#}");
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
+        // A routed shape wakes for its own table only when the router has a change for it.
+        let routed = s.router.routed(table, id);
+        let wake = l.wake.clone();
         drop(l);
-        let waits = versions.iter_mut().map(|v| v.changed().boxed());
+        let mut waits: Vec<BoxFuture<'_, bool>> = versions
+            .iter_mut()
+            .skip(usize::from(routed))
+            .map(|v| async { v.changed().await.is_err() }.boxed())
+            .collect();
+        if routed {
+            waits.push(
+                async move {
+                    wake.notified().await;
+                    false
+                }
+                .boxed(),
+            );
+        }
         // Wakes now and then to notice that the sweep dropped the log.
-        if let Ok((Err(_), _, _)) = tokio::time::timeout(Duration::from_secs(30), futures::future::select_all(waits)).await {
-            return;
+        if let Ok((true, _, _)) = tokio::time::timeout(Duration::from_secs(30), futures::future::select_all(waits)).await {
+            break;
         }
     }
+    s.router.unregister(table, id);
 }
 
 /// Drops the logs of shapes nobody asked for in a while.

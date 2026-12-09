@@ -90,8 +90,9 @@ pub struct TableLog {
 #[derive(Default)]
 struct State {
     logs: HashMap<u32, TableLog>,
-    /// Every change up to this position has arrived.
-    head: u64,
+    /// Every change up to this position has arrived. A MongoDB write that changes several documents (a
+    /// batched insert) may arrive in parts: the head is then inside its position, `(time, last index)`.
+    head: Pos,
     /// The furthest position the database has said it reached.
     seen: u64,
 }
@@ -160,7 +161,7 @@ impl Engine {
                     let head = st.head;
                     st.logs.entry(t.id).or_insert_with(|| TableLog {
                         changes: vec![],
-                        floor: (head, LAST),
+                        floor: head,
                         version: watch::channel(0).0,
                     });
                     Ok(t)
@@ -180,12 +181,12 @@ impl Engine {
     }
 
     /// Runs `f` on the log of the table `id`.
-    pub fn with_log<T>(&self, id: u32, f: impl FnOnce(&TableLog, u64) -> T) -> T {
+    pub fn with_log<T>(&self, id: u32, f: impl FnOnce(&TableLog, Pos) -> T) -> T {
         let st = self.state.read();
         f(st.logs.get(&id).expect("tracked tables have a log"), st.head)
     }
 
-    pub fn head(&self) -> u64 {
+    pub fn head(&self) -> Pos {
         self.state.read().head
     }
 
@@ -216,13 +217,13 @@ impl Engine {
     pub fn start_at(&self, head: u64, reset: bool) {
         let mut st = self.state.write();
         if reset {
-            st.head = head;
+            st.head = (head, LAST);
             for log in st.logs.values_mut() {
                 log.changes.clear();
                 log.floor = (head, LAST);
             }
-        } else if st.head == 0 {
-            st.head = head;
+        } else if st.head.0 == 0 {
+            st.head = (head, LAST);
             for log in st.logs.values_mut() {
                 log.floor = (head, LAST);
             }
@@ -241,7 +242,7 @@ impl Engine {
     pub fn advance(&self, pos: u64) {
         let mut st = self.state.write();
         st.seen = st.seen.max(pos);
-        st.head = st.head.max(pos);
+        st.head = st.head.max((pos, LAST));
     }
 
     /// Marks the engine ready once the stream has reached `target` (a position from when it started).
@@ -250,7 +251,7 @@ impl Engine {
             return;
         }
         let st = self.state.read();
-        if st.seen.max(st.head) >= target {
+        if st.seen.max(st.head.0) >= target {
             drop(st);
             self.ready.send_replace(true);
             info!("caught up with the database's changes; serving shapes");
@@ -259,16 +260,20 @@ impl Engine {
 
     /// Adds a committed transaction's changes (by table id) to the logs of the tracked tables, and wakes their
     /// waiters. `pos` is the transaction's position; one already in the log (sent again after a reconnect) is
-    /// ignored. Says whether it was added.
-    pub fn commit(&self, pos: u64, changes: Vec<(u32, Change)>) -> bool {
+    /// ignored. With `complete` false, more changes at `pos` may follow. Says whether it was added.
+    pub fn commit(&self, pos: u64, changes: Vec<(u32, Change)>, complete: bool) -> bool {
         let mut st = self.state.write();
         if pos > st.seen {
             st.seen = pos;
         }
-        if pos <= st.head {
+        let first = changes.first().map_or((pos, LAST), |(_, c)| c.pos);
+        if first <= st.head {
             return false;
         }
-        st.head = pos;
+        st.head = match (complete, changes.last()) {
+            (false, Some((_, c))) => c.pos,
+            _ => (pos, LAST),
+        };
         let mut touched = vec![];
         for (id, c) in changes {
             if let Some(log) = st.logs.get_mut(&id) {
@@ -310,7 +315,7 @@ impl Engine {
         }
         let mut ack = match open {
             Some(p) => p - 1,
-            None => st.seen.max(st.head),
+            None => st.seen.max(st.head.0),
         };
         for log in st.logs.values() {
             if let Some(first) = log.changes.first() {

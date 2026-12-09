@@ -5,6 +5,7 @@ mod mongo;
 mod pgoutput;
 mod postgres;
 mod predicate;
+mod route;
 mod shape;
 mod source;
 mod sql;

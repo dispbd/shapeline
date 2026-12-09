@@ -229,6 +229,14 @@ pub enum Key {
 }
 
 impl Key {
+    /// A hash of the key, for routing changes to the shapes that want their values.
+    pub fn hash64(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.hash(&mut h);
+        h.finish()
+    }
+
     pub fn of(v: &Bson) -> Key {
         match v {
             Bson::Null | Bson::Undefined => Key::Null,

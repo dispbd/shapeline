@@ -83,7 +83,7 @@ impl Postgres {
             Some(lsn) => {
                 let confirmed = Lsn::parse(&lsn)?.as_u64();
                 engine.start_at(confirmed.saturating_sub(1), false);
-                (confirmed.max(engine.head() + 1), confirmed)
+                (confirmed.max(engine.head().0 + 1), confirmed)
             }
         };
         let url = url::Url::parse(&cfg.database_url)?;
@@ -162,7 +162,7 @@ impl Postgres {
                             engine.saw(end_lsn.as_u64());
                             // After a reconnect the server may send again what is already here; `commit` skips it.
                             if let Some((lsn, _, changes)) = tx.take() {
-                                engine.commit(lsn, changes);
+                                engine.commit(lsn, changes, true);
                             }
                         }
                         ReplicationEvent::KeepAlive { wal_end, .. } => engine.saw(wal_end.as_u64()),
@@ -297,7 +297,7 @@ impl Source for Postgres {
         deps: &'a [(Tracked, String)],
     ) -> BoxFuture<'a, Result<(Vec<Row>, Pos)>> {
         async move {
-            let mut pos: Pos = engine.with_log(table.id, |_, head| (head, LAST));
+            let mut pos: Pos = engine.with_log(table.id, |_, head| (head.0, LAST));
             let mut db = self.pool.get().await?;
             let tx = db
                 .build_transaction()

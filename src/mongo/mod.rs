@@ -137,8 +137,12 @@ impl Matcher for Mql {
 }
 
 /// A transaction being read: its position and changes by collection.
+/// The changes of one cluster time. A write of many documents (insert_many, update_many) and a transaction share
+/// one; the first is committed event by event, a transaction only once complete.
 struct Pending {
     pos: u64,
+    /// The index the next change gets.
+    next: u32,
     changes: Vec<(u32, Change)>,
     token: ResumeToken,
 }
@@ -194,32 +198,54 @@ impl Mongo {
         Ok(cursor.try_collect().await?)
     }
 
-    /// A position the snapshot reads can use: the head of the change log, or later if the head is too old for
-    /// MongoDB's snapshot history (an idle database).
+    /// A cluster time the snapshot reads can use, whose changes are all in the log: the head of the change log, or
+    /// later if the head is too old for MongoDB's snapshot history (an idle database). Reads at it see what the
+    /// log has up to `(it, LAST)`.
     async fn read_position(&self, engine: &Engine) -> Result<u64> {
-        let head = engine.head();
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
-        if (head >> 32) + 60 >= now {
-            return Ok(head);
-        }
-        // Write something, and wait for the stream to pass it.
-        let mut session = self.client.start_session().await?;
-        self.db
-            .collection::<Document>(STATE)
-            .update_one(doc! { "_id": format!("{}-mark", self.cfg.slot) }, doc! { "$currentDate": { "at": true } })
-            .upsert(true)
-            .session(&mut session)
-            .await?;
-        let mark = session.operation_time().map(pos_of).context("no operation time")?;
         let mut ready = engine.ready.subscribe();
         let deadline = Instant::now() + Duration::from_secs(10);
-        while engine.head() < mark {
+        let mut mark = None;
+        // A head inside a cluster time: the rest of it, or a later time, usually comes within the stream's next
+        // batch. Reading before it would miss the part the log has, and a client of a rule whose subquery that
+        // part changed would be told to reload again.
+        let start = engine.head();
+        if start.1 != LAST {
+            let until = Instant::now() + Duration::from_secs(1);
+            while engine.head().1 != LAST && engine.head().0 == start.0 && Instant::now() < until {
+                let _ = tokio::time::timeout(Duration::from_millis(20), ready.changed()).await;
+            }
+        }
+        loop {
+            // A head inside a cluster time (the log has part of a write of many documents, and the stream may
+            // never pause for the rest under steady writes): read just before it. The log has every change of
+            // that time, so clients get them all from there.
+            let head = match engine.head() {
+                (p, LAST) => p,
+                (p, _) => p - 1,
+            };
+            // Once a mark was written, wait for the stream to pass it.
+            if mark.is_none_or(|m| head >= m) {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+                if (head >> 32) + 60 >= now {
+                    return Ok(head);
+                }
+                // Too old for MongoDB's snapshot history (an idle database): write something, and wait for the
+                // stream to pass it.
+                let mut session = self.client.start_session().await?;
+                self.db
+                    .collection::<Document>(STATE)
+                    .update_one(doc! { "_id": format!("{}-mark", self.cfg.slot) }, doc! { "$currentDate": { "at": true } })
+                    .upsert(true)
+                    .session(&mut session)
+                    .await?;
+                mark = Some(session.operation_time().map(pos_of).context("no operation time")?);
+                continue;
+            }
             if Instant::now() > deadline {
                 bail!("the change stream is behind; try again");
             }
             let _ = tokio::time::timeout(Duration::from_millis(50), ready.changed()).await;
         }
-        Ok(engine.head())
     }
 
     async fn stream(self: Arc<Self>, engine: Arc<Engine>) -> Result<()> {
@@ -273,7 +299,7 @@ impl Mongo {
             o
         };
         let pipeline = vec![doc! { "$match": { "ns.coll": { "$ne": STATE } } }];
-        let mut cs = match &resume {
+        let cs = match &resume {
             Some(t) => match self.db.watch().pipeline(pipeline.clone()).with_options(opts(Some(t.clone()))).await {
                 Ok(cs) => {
                     engine.start_at(token_pos(t).unwrap_or(now - 1), false);
@@ -295,54 +321,107 @@ impl Mongo {
         .with_type::<ChangeStreamEvent<Document>>();
         info!("following the change stream of {}", self.db_name);
 
+        // A task reads the stream ahead (the driver decodes the next events while these are committed), and tells
+        // when the batch so far is used up: the channel is empty. `None` is an empty batch, with its high water mark.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<(Option<ChangeStreamEvent<Document>>, Option<ResumeToken>)>>(4096);
+        let reader = tokio::spawn(async move {
+            let mut cs = cs;
+            loop {
+                let r = cs.next_if_any().await.map(|ev| (ev, cs.resume_token())).map_err(anyhow::Error::from);
+                let failed = r.is_err();
+                if tx.send(r).await.is_err() || failed {
+                    return;
+                }
+            }
+        });
+        struct Abort(tokio::task::JoinHandle<()>);
+        impl Drop for Abort {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let _reader = Abort(reader);
+
         let mut pending: Option<Pending> = None;
+        // Changes ready for clients, committed together once the events read so far are used up: one commit (one
+        // wakeup of the shapes) per batch, not per event, and no wait for it.
+        let mut ready: Vec<(u32, Change)> = vec![];
+        // The latest cluster time known complete, and its resume token: a restart can resume after it.
+        let mut sealed: Option<(u64, ResumeToken)> = None;
         let mut tick = Instant::now();
-        let commit = |p: Pending, engine: &Engine| {
-            engine.commit(p.pos, p.changes);
-            self.tokens.lock().push_back((p.pos, p.token));
+        let seal = |p: Pending, ready: &mut Vec<(u32, Change)>, sealed: &mut Option<(u64, ResumeToken)>| {
+            ready.extend(p.changes);
+            *sealed = Some((p.pos, p.token));
         };
-        loop {
-            match cs.next_if_any().await? {
-                Some(ev) => {
-                    let p = ev.cluster_time.map(pos_of).context("a change event without a cluster time")?;
-                    if pending.as_ref().is_some_and(|x| x.pos != p) {
-                        commit(pending.take().unwrap(), &engine);
-                    }
-                    let in_tx = ev.txn_number.is_some();
-                    let token = ev.id.clone();
-                    let px = pending.get_or_insert_with(|| Pending {
-                        pos: p,
-                        changes: vec![],
-                        token: token.clone(),
-                    });
-                    px.token = token.clone();
-                    if self.add(ev, px)? {
-                        // Dropped, renamed: the next stream starts after it.
-                        commit(pending.take().unwrap(), &engine);
-                        bail!("the change stream was invalidated (a dropped or renamed database)");
-                    }
-                    // Outside a transaction an event is all of its write. In one, the transaction is complete
-                    // once the batch's high water mark is past it.
-                    let complete = !in_tx || cs.resume_token().filter(|t| *t != token).and_then(|t| token_pos(&t)).is_some_and(|hw| hw > p);
-                    if complete {
-                        commit(pending.take().unwrap(), &engine);
-                    }
+        let flush = |ready: &mut Vec<(u32, Change)>, sealed: &mut Option<(u64, ResumeToken)>, pending: Option<&Pending>, engine: &Engine| {
+            // The cluster time still open has changes in `ready` (a write of many documents): the head stays
+            // inside it.
+            match pending.filter(|x| ready.last().is_some_and(|(_, c)| c.pos.0 == x.pos)) {
+                Some(x) => {
+                    engine.commit(x.pos, std::mem::take(ready), false);
                 }
                 None => {
-                    if let Some(t) = cs.resume_token() {
-                        if let Some(hw) = token_pos(&t) {
-                            if pending.as_ref().is_some_and(|x| x.pos < hw) {
-                                commit(pending.take().unwrap(), &engine);
+                    if let Some((p, _)) = sealed {
+                        engine.commit(*p, std::mem::take(ready), true);
+                    }
+                }
+            }
+            if let Some(s) = sealed.take() {
+                self.tokens.lock().push_back(s);
+            }
+        };
+        loop {
+            let Some(first) = rx.recv().await else { bail!("the change stream ended") };
+            let mut next = Some(first);
+            while let Some(r) = next.take() {
+                match r? {
+                    (Some(ev), _) => {
+                        let p = ev.cluster_time.map(pos_of).context("a change event without a cluster time")?;
+                        if pending.as_ref().is_some_and(|x| x.pos != p) {
+                            seal(pending.take().unwrap(), &mut ready, &mut sealed);
+                        }
+                        let in_tx = ev.txn_number.is_some();
+                        let token = ev.id.clone();
+                        let px = pending.get_or_insert_with(|| Pending {
+                            pos: p,
+                            next: 0,
+                            changes: vec![],
+                            token: token.clone(),
+                        });
+                        px.token = token;
+                        if self.add(ev, px)? {
+                            // Dropped, renamed: the next stream starts after it.
+                            seal(pending.take().unwrap(), &mut ready, &mut sealed);
+                            flush(&mut ready, &mut sealed, None, &engine);
+                            bail!("the change stream was invalidated (a dropped or renamed database)");
+                        }
+                        // Outside a transaction an event is all of its write: ready now, though more events of the
+                        // same cluster time may follow. A transaction waits until its cluster time is complete.
+                        if !in_tx {
+                            ready.append(&mut px.changes);
+                        }
+                    }
+                    (None, t) => {
+                        if let Some((t, hw)) = t.and_then(|t| token_pos(&t).map(|hw| (t, hw))) {
+                            // An empty batch: the server read the oplog up to `hw`, and a write is one oplog entry,
+                            // so every event of a time up to it came.
+                            if pending.as_ref().is_some_and(|x| x.pos <= hw) {
+                                seal(pending.take().unwrap(), &mut ready, &mut sealed);
                             }
+                            flush(&mut ready, &mut sealed, pending.as_ref(), &engine);
                             engine.saw(hw);
-                            if pending.is_none() && hw > engine.head() {
+                            if pending.is_none() && (hw, LAST) > engine.head() {
                                 engine.advance(hw);
                                 self.tokens.lock().push_back((hw, t));
                             }
                         }
                     }
                 }
+                if ready.len() < 5000 {
+                    next = rx.try_recv().ok();
+                }
             }
+            flush(&mut ready, &mut sealed, pending.as_ref(), &engine);
             engine.ready_at(now);
             if tick.elapsed() >= Duration::from_secs(1) {
                 tick = Instant::now();
@@ -356,9 +435,9 @@ impl Mongo {
     fn add(&self, ev: ChangeStreamEvent<Document>, tx: &mut Pending) -> Result<bool> {
         let coll = ev.ns.as_ref().and_then(|n| n.coll.clone());
         let id = |c: &Option<String>| c.as_ref().and_then(|c| self.collections.read().get(c).map(|x| x.0));
-        let p = (tx.pos, tx.changes.len() as u32);
         let truncate = |id: u32, tx: &mut Pending| {
-            let p = (tx.pos, tx.changes.len() as u32);
+            let p = (tx.pos, tx.next);
+            tx.next += 1;
             tx.changes.push((id, Change::new(p, 0, Op::Truncate, None, None)));
         };
         match ev.operation_type {
@@ -377,7 +456,10 @@ impl Mongo {
                 }
             }
             OperationType::Insert | OperationType::Update | OperationType::Replace | OperationType::Delete => {
-                let Some(id) = id(&coll) else { return Ok(false) };
+                let Some(id) = id(&coll) else {
+                    tracing::trace!(collection = ?coll, "a change of a collection nobody follows");
+                    return Ok(false);
+                };
                 let (new, old) = (ev.full_document, ev.full_document_before_change);
                 let op = match ev.operation_type {
                     OperationType::Insert => Op::Insert,
@@ -396,6 +478,8 @@ impl Mongo {
                     truncate(id, tx);
                     return Ok(false);
                 }
+                let p = (tx.pos, tx.next);
+                tx.next += 1;
                 let mut c = Change::new(p, 0, op, new.as_ref().map(to_row), old.as_ref().map(to_row));
                 if ev.operation_type == OperationType::Update {
                     if let Some(u) = &ev.update_description {
@@ -628,6 +712,18 @@ impl Source for Mongo {
             Ok((docs.iter().map(to_row).collect(), (p, LAST)))
         }
         .boxed()
+    }
+
+    fn route_keys(&self, change: &Change, field: &str) -> Option<Vec<u64>> {
+        if change.op == Op::Truncate {
+            return None;
+        }
+        let docs = change.docs.as_ref()?;
+        let mut keys = vec![];
+        for d in [&docs.new, &docs.old].into_iter().flatten() {
+            keys.extend(filter::selected(d, field).iter().map(|v| filter::Key::of(v).hash64()));
+        }
+        Some(keys)
     }
 
     fn indexed<'a>(&'a self, engine: &'a Arc<Engine>, table: &'a Tracked, cond: &'a str, _at: Pos) -> BoxFuture<'a, Result<Option<Arc<dyn Indexed>>>> {

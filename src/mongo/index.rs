@@ -40,6 +40,31 @@ pub struct Index {
     filter: Filter,
     specs: Vec<Spec>,
     state: Mutex<State>,
+    /// The subquery whose values a row must have (`{field: {$inSelect}}` at the top of the rule), and those
+    /// values, hashed, as of the last evaluation.
+    route: Option<(usize, parking_lot::Mutex<std::collections::HashSet<u64>>)>,
+}
+
+/// The fields the rule `d` requires to be in a subquery's values: `{field: {$inSelect: ..}}` at its top, or in a
+/// top-level `$and`.
+fn required(d: &Document, out: &mut Vec<String>) {
+    for (k, v) in d {
+        match v {
+            Bson::Array(items) if k == "$and" => {
+                for i in items {
+                    if let Bson::Document(i) = i {
+                        required(i, out);
+                    }
+                }
+            }
+            Bson::Document(x) if !k.starts_with('$') && x.len() == 1 && x.contains_key("$inSelect") => out.push(k.clone()),
+            _ => {}
+        }
+    }
+}
+
+fn hashed(sets: &Counted, k: usize) -> std::collections::HashSet<u64> {
+    sets.0[k].keys().map(Key::hash64).collect()
 }
 
 /// The values a change adds to (or removes from) subquery `k`, before and after it.
@@ -124,13 +149,27 @@ impl Index {
                 sets.apply(k, filter::selected(&doc, &spec.select), true);
             }
         }
+        let specs: Vec<Spec> = specs.into_iter().map(|(_, s)| s).collect();
+        let mut req = vec![];
+        required(d, &mut req);
+        let route = req
+            .iter()
+            .find_map(|f| {
+                let mut ks = specs.iter().enumerate().filter(|(_, s)| s.field == *f);
+                match (ks.next(), ks.next()) {
+                    (Some((k, _)), None) => Some(k),
+                    _ => None,
+                }
+            })
+            .map(|k| (k, parking_lot::Mutex::new(hashed(&sets, k))));
         Ok(Some(Index {
             db: mongo.db.clone(),
             coll: super::table_coll(table),
             table: table.id,
             filter,
-            specs: specs.into_iter().map(|(_, s)| s).collect(),
+            specs,
             state: Mutex::new(State { sets, at: (p, LAST) }),
+            route,
         }))
     }
 
@@ -176,10 +215,24 @@ impl Index {
 }
 
 impl Indexed for Index {
-    fn evaluate<'a>(&'a self, engine: &'a Arc<Engine>, from: Pos, to: Pos) -> BoxFuture<'a, Result<Computed>> {
+    fn route(&self) -> Option<crate::route::Route> {
+        let (k, keys) = self.route.as_ref()?;
+        Some(crate::route::Route {
+            field: self.specs[*k].field.clone(),
+            keys: keys.lock().clone(),
+        })
+    }
+
+    fn evaluate<'a>(&'a self, engine: &'a Arc<Engine>, from: Pos, to: Pos, hits: Option<Vec<Arc<Change>>>) -> BoxFuture<'a, Result<Computed>> {
         async move {
             let mut st = self.state.lock().await;
-            let mut sets = st.sets.clone();
+            // Nothing new for this rule: most wakeups, with many shapes on a busy collection.
+            if from >= to {
+                return Ok(Computed { changes: vec![], moves: vec![], refetch: None });
+            }
+            // Usually the range starts where the index is: work on its sets in place, without a copy.
+            let in_place = from == st.at;
+            let mut sets = if in_place { std::mem::take(&mut st.sets) } else { st.sets.clone() };
             let lost = Computed {
                 changes: vec![],
                 moves: vec![],
@@ -197,12 +250,22 @@ impl Indexed for Index {
                     apply(&mut sets, *k, &self.specs[*k], c, true);
                 }
             }
-            let Some(deps) = self.dep_changes(engine, from, to) else { return Ok(lost) };
-            let main: Vec<Arc<Change>> = engine.with_log(self.table, |log, _| {
-                let x = log.changes.partition_point(|c| c.pos <= from);
-                let y = log.changes.partition_point(|c| c.pos <= to);
-                log.changes[x..y.max(x)].to_vec()
-            });
+            let Some(deps) = self.dep_changes(engine, from, to) else {
+                if in_place {
+                    st.sets = sets;
+                }
+                return Ok(lost);
+            };
+            // The routed changes are enough while the values stay; once a subquery changed, a row with a value
+            // it added may be anywhere after.
+            let main: Vec<Arc<Change>> = match hits {
+                Some(h) if deps.is_empty() => h.into_iter().filter(|c| c.pos > from && c.pos <= to).collect(),
+                _ => engine.with_log(self.table, |log, _| {
+                    let x = log.changes.partition_point(|c| c.pos <= from);
+                    let y = log.changes.partition_point(|c| c.pos <= to);
+                    log.changes[x..y.max(x)].to_vec()
+                }),
+            };
             let mut out = Computed {
                 changes: Vec::with_capacity(main.len()),
                 moves: vec![],
@@ -243,7 +306,11 @@ impl Indexed for Index {
                     out.changes.push((c.clone(), new_in, old_in));
                 }
             }
-            if to > st.at {
+            tracing::trace!(?from, ?to, at = ?st.at, main = main.len(), deps = deps.len(), sent = out.changes.iter().filter(|c| c.1 || c.2).count(), moves = out.moves.len(), values = ?sets.0.iter().map(|m| m.len()).collect::<Vec<_>>(), "indexed rule evaluated");
+            if in_place || to > st.at {
+                if let Some((k, keys)) = &self.route {
+                    *keys.lock() = hashed(&sets, *k);
+                }
                 st.sets = sets;
                 st.at = to;
             }
