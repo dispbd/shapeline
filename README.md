@@ -96,6 +96,8 @@ load generator, at 500–1000 inserts/s a commit reaches 1000 or 5000 live clien
 of memory. Electric, tuned for memory and behind Varnish, comes close on fan-out (7 ms idle) but falls behind
 from about 3000 inserts/s; Bolide's TypeScript `replicationSync` takes 170 ms–1 s for the same fan-out.
 
+Next steps: [docs/roadmap.md](docs/roadmap.md).
+
 ## Limits of the proof of concept
 
 - The change log is in memory: a restart replays what is kept from the slot, and a client further behind than
