@@ -195,8 +195,47 @@ fn up_to_date() -> Value {
 pub async fn handle(State(s): State<Arc<Shapes>>, Query(q): Query<Vec<(String, String)>>) -> Response {
     match serve(&s, &q).await {
         Ok(r) => r,
-        Err(e) => error(StatusCode::BAD_REQUEST, format!("{e:#}")),
+        Err(e) => {
+            let status = status_of(&e);
+            let mut res = error(status, format!("{e:#}"));
+            if status == StatusCode::SERVICE_UNAVAILABLE {
+                tracing::warn!("shape request failed, the client will retry: {e:#}");
+                res.headers_mut().insert("retry-after", HeaderValue::from_static("5"));
+            }
+            res
+        }
     }
+}
+
+/// 400 for a request the database refused (a bad condition, a missing table), which asking again won't fix;
+/// 503 for a database that can't answer now (down, restarting, overloaded), which a client retries.
+fn status_of(e: &anyhow::Error) -> StatusCode {
+    use mongodb::error::ErrorKind;
+    let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+    for cause in e.chain() {
+        if let Some(pg) = cause.downcast_ref::<tokio_postgres::Error>() {
+            return match pg.code() {
+                // Connection, resources, operator intervention (incl. statement_timeout), system errors,
+                // serialization failures.
+                Some(c) if matches!(&c.code()[..2], "08" | "53" | "57" | "58" | "40") => unavailable,
+                Some(_) => StatusCode::BAD_REQUEST,
+                // No SQLSTATE: the connection itself failed.
+                None => unavailable,
+            };
+        }
+        if cause.downcast_ref::<deadpool_postgres::PoolError>().is_some() {
+            return unavailable;
+        }
+        if let Some(m) = cause.downcast_ref::<mongodb::error::Error>() {
+            return match m.kind.as_ref() {
+                // Errors of a server stepping down or shutting down, or of a time limit.
+                ErrorKind::Command(c) if matches!(c.code, 6 | 7 | 50 | 89 | 91 | 189 | 262 | 9001 | 10107 | 11600 | 11602 | 13435 | 13436) => unavailable,
+                ErrorKind::Command(_) | ErrorKind::InvalidArgument { .. } => StatusCode::BAD_REQUEST,
+                _ => unavailable,
+            };
+        }
+    }
+    StatusCode::BAD_REQUEST
 }
 
 async fn serve(s: &Arc<Shapes>, q: &[(String, String)]) -> Result<Response> {
@@ -639,7 +678,15 @@ async fn follow(s: Arc<Shapes>, log: std::sync::Weak<ShapeLog>, oids: Vec<u32>) 
 pub async fn sweep(s: Arc<Shapes>) {
     loop {
         tokio::time::sleep(Duration::from_secs(30)).await;
-        s.logs.lock().retain(|_, l| l.data.read().used.elapsed() < Duration::from_secs(300));
+        let used: std::collections::HashSet<(u32, String)> = {
+            let mut logs = s.logs.lock();
+            logs.retain(|_, l| l.data.read().used.elapsed() < Duration::from_secs(300));
+            logs.values()
+                .flat_map(|l| std::iter::once((l.table.id, l.where_sql.clone())).chain(l.deps.iter().map(|(t, w)| (t.id, w.clone()))))
+                .collect()
+        };
+        // Compiled conditions carry their params (one per user, often): keep only those of the shapes kept.
+        s.predicates.lock().retain(|k, _| used.contains(k));
     }
 }
 
@@ -700,6 +747,18 @@ async fn evaluate(s: &Arc<Shapes>, table: &Tracked, cond: &str, changes: &[Arc<C
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn database_outages_are_retryable() {
+        use axum::http::StatusCode;
+        let bad = anyhow::anyhow!("table: \"a.b.c\" is not a table name");
+        assert_eq!(super::status_of(&bad), StatusCode::BAD_REQUEST);
+        let io = mongodb::error::Error::from(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        assert_eq!(
+            super::status_of(&anyhow::Error::from(io).context("first load")),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
 
     #[test]
     fn cursor_is_shared_by_clients_and_always_moves_on() {

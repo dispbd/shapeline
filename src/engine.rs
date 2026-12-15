@@ -186,6 +186,11 @@ impl Engine {
         f(st.logs.get(&id).expect("tracked tables have a log"), st.head)
     }
 
+    /// Is the stream down (and being reconnected)?
+    pub fn failing(&self) -> bool {
+        self.failing.load(Ordering::Relaxed)
+    }
+
     pub fn head(&self) -> Pos {
         self.state.read().head
     }

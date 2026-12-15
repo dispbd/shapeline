@@ -37,9 +37,49 @@ pub struct Config {
     /// When set, every request must carry `secret=<this>`.
     pub secret: Option<String>,
     pub pool_size: usize,
+    /// The longest a query that runs a shape's condition (a first load, an evaluation) may take.
+    pub query_timeout: Duration,
     /// MongoDB: how rules with `$inSelect` follow the collections they read: `index` (in the service) or
     /// `lookup` (MongoDB's `$lookup` on each batch, and a reload when a row they read changes).
     pub subqueries: String,
+}
+
+/// Like Electric's: `active` once the stream has caught up and while it is up, else 503 with why.
+async fn health(axum::extract::State(s): axum::extract::State<std::sync::Arc<shape::Shapes>>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let status = if !*s.engine.ready.borrow() {
+        "starting"
+    } else if s.engine.failing() {
+        "waiting"
+    } else {
+        "active"
+    };
+    let code = if status == "active" {
+        axum::http::StatusCode::OK
+    } else {
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    };
+    (code, [(header::CONTENT_TYPE, "application/json")], format!(r#"{{"status":"{status}"}}"#)).into_response()
+}
+
+/// Ctrl+C, or SIGTERM from Docker or Kubernetes (as PID 1 in a container, nothing else would stop the process).
+async fn shutdown() {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("a SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await.ok();
+    info!("shutting down");
+    // Live requests wait up to LONG_POLL_MS; clients reconnect anyway, so don't outwait Docker's 10 s grace.
+    tokio::spawn(async {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        std::process::exit(0);
+    });
 }
 
 fn env<T: FromStr>(name: &str, default: T) -> Result<T> {
@@ -64,6 +104,7 @@ impl Config {
             long_poll: Duration::from_millis(env("LONG_POLL_MS", 20_000)?),
             secret: std::env::var("SECRET").ok().filter(|s| !s.is_empty()),
             pool_size: env("POOL_SIZE", 16)?,
+            query_timeout: Duration::from_millis(env("QUERY_TIMEOUT_MS", 60_000)?),
             subqueries: env("SUBQUERIES", "index".to_string())?,
         };
         anyhow::ensure!(
@@ -92,7 +133,15 @@ async fn main() -> Result<()> {
     };
     source.prepare().await?;
     let engine = engine::Engine::new(cfg, source);
-    tokio::spawn(engine.clone().replicate());
+    // Replication runs for as long as the service does; if it dies (a bug), so does the service, rather than
+    // serve shapes that silently stop changing.
+    let replication = tokio::spawn(engine.clone().replicate());
+    tokio::spawn(async move {
+        if let Err(e) = replication.await {
+            tracing::error!("replication task died: {e}");
+            std::process::exit(1);
+        }
+    });
 
     let cors = |res: axum::response::Response| async move {
         let mut res = res;
@@ -110,7 +159,7 @@ async fn main() -> Result<()> {
     let app = Router::new()
         .route("/v1/shape", get(shape::handle))
         .route("/health", get(|| async { "ok" }))
-        .route("/v1/health", get(|| async { r#"{"status":"active"}"# }))
+        .route("/v1/health", get(health))
         .with_state(shapes)
         .layer(axum::middleware::map_response(cors));
     // Long-poll answers are small: without TCP_NODELAY, Nagle's algorithm holds them back for a delayed ACK.
@@ -118,10 +167,6 @@ async fn main() -> Result<()> {
         let _ = tcp.set_nodelay(true);
     });
     info!("shapeline listening on :{port}");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            tokio::signal::ctrl_c().await.ok();
-        })
-        .await?;
+    axum::serve(listener, app).with_graceful_shutdown(shutdown()).await?;
     Ok(())
 }
