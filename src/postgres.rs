@@ -20,11 +20,30 @@ use crate::sql::{ident, inline_params, literal, qualified_table};
 use crate::Config;
 
 const MARK: &str = "shapeline";
+/// The alias of a shape's row in queries: one no column is likely to have.
+const ROW: &str = "\"shapeline row\"";
 
 pub struct Postgres {
     cfg: Config,
     pub pool: Pool,
     system_id: RwLock<String>,
+    /// How the values of each column type of a tracked table become JSON, by the type's oid (see `Ty`).
+    types: RwLock<HashMap<u32, Ty>>,
+}
+
+/// A column type as `to_jsonb` sees it: a domain is its base type, an array has an element type.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ty {
+    /// The type, or a domain's base type.
+    pub base: u32,
+    /// For an array: its element's (base) type and the delimiter between elements.
+    pub elem: Option<(u32, u8)>,
+}
+
+impl Ty {
+    fn plain(oid: u32) -> Ty {
+        Ty { base: oid, elem: None }
+    }
 }
 
 /// A transaction being read: its commit LSN, its xid, and its changes by relation.
@@ -41,6 +60,7 @@ impl Postgres {
             cfg,
             pool,
             system_id: Default::default(),
+            types: Default::default(),
         }))
     }
 
@@ -135,19 +155,28 @@ impl Postgres {
                         ReplicationEvent::XLogData { data, .. } => {
                             let Some((lsn, xid, changes)) = tx.as_mut() else { continue };
                             let at = |n: usize| (*lsn, n as u32);
-                            match pgoutput::decode(&data, &relations)? {
-                                Message::Relation(id, rel) => { relations.insert(id, rel); }
+                            // The server sends a relation before its first change in a session; one missing is a
+                            // broken stream, which the engine reconnects instead of guessing.
+                            let msg = pgoutput::decode(&data, &relations)?;
+                            if let Message::Relation(id, r) = msg {
+                                relations.insert(id, r);
+                                continue;
+                            }
+                            let rel = |id: &u32| relations.get(id).with_context(|| format!("pgoutput: a change of relation {id} before its description"));
+                            let types = self.types.read();
+                            match msg {
+                                Message::Relation(..) => {}
                                 Message::Insert { relation, new } => {
-                                    let new = Some(values(&relations[&relation], new));
+                                    let new = Some(values(rel(&relation)?, new, &types));
                                     changes.push((relation, Change::new(at(changes.len()), *xid, Op::Insert, new, None)));
                                 }
                                 Message::Update { relation, old, new } => {
-                                    let rel = &relations[&relation];
-                                    let (new, old) = (Some(values(rel, new)), old.map(|o| values(rel, o)));
+                                    let r = rel(&relation)?;
+                                    let (new, old) = (Some(values(r, new, &types)), old.map(|o| values(r, o, &types)));
                                     changes.push((relation, Change::new(at(changes.len()), *xid, Op::Update, new, old)));
                                 }
                                 Message::Delete { relation, old } => {
-                                    let old = Some(values(&relations[&relation], old));
+                                    let old = Some(values(rel(&relation)?, old, &types));
                                     changes.push((relation, Change::new(at(changes.len()), *xid, Op::Delete, None, old)));
                                 }
                                 Message::Truncate { relations: rels } => {
@@ -246,13 +275,35 @@ impl Source for Postgres {
             }
             let cols = db
                 .query(
-                    "select a.attname::text, coalesce(a.attnum = any(i.indkey), false), a.atttypid::int8 from pg_attribute a left join pg_index i on i.indrelid = a.attrelid and i.indisprimary where a.attrelid = $1::int8::oid and a.attnum > 0 and not a.attisdropped order by a.attnum",
+                    // Each column's type, a domain's base type, and an array's element (base) type and delimiter.
+                    "select a.attname::text, coalesce(a.attnum = any(i.indkey), false), a.atttypid::int8, bt.oid::int8,
+                       coalesce(et.oid, 0)::int8, coalesce(e.typdelim, ',')::text
+                     from pg_attribute a
+                     left join pg_index i on i.indrelid = a.attrelid and i.indisprimary
+                     join pg_type t on t.oid = a.atttypid
+                     join pg_type bt on bt.oid = case when t.typtype = 'd' then t.typbasetype else t.oid end
+                     left join pg_type e on e.oid = bt.typelem and bt.typcategory = 'A'
+                     left join pg_type et on et.oid = case when e.typtype = 'd' then e.typbasetype else e.oid end
+                     where a.attrelid = $1::int8::oid and a.attnum > 0 and not a.attisdropped order by a.attnum",
                     &[&(oid as i64)],
                 )
                 .await?;
             let columns: Vec<String> = cols.iter().map(|r| r.get(0)).collect();
             let pk: Vec<String> = cols.iter().filter(|r| r.get::<_, bool>(1)).map(|r| r.get(0)).collect();
-            let types = cols.iter().map(|r| (r.get::<_, String>(0), r.get::<_, i64>(2) as u32)).collect();
+            // Conditions compare by the base type: a domain over integer is an integer.
+            let types = cols.iter().map(|r| (r.get::<_, String>(0), r.get::<_, i64>(3) as u32)).collect();
+            {
+                let mut known = self.types.write();
+                for r in &cols {
+                    let elem = r.get::<_, i64>(4) as u32;
+                    let delim = r.get::<_, String>(5).bytes().next().unwrap_or(b',');
+                    let ty = Ty {
+                        base: r.get::<_, i64>(3) as u32,
+                        elem: (elem != 0).then_some((elem, delim)),
+                    };
+                    known.insert(r.get::<_, i64>(2) as u32, ty);
+                }
+            }
             if pk.is_empty() {
                 bail!("{name} has no primary key; shapes need one to identify rows");
             }
@@ -284,7 +335,15 @@ impl Source for Postgres {
         async move {
             let payload: Vec<Value> = changes.iter().enumerate().map(|(i, c)| json!({ "i": i, "new": c.new, "old": c.old })).collect();
             let cond = if cond.is_empty() { "true" } else { cond };
-            evaluate_now(&self.pool, &table.name, search_path(&table.schema), cond, Value::Array(payload).to_string()).await
+            evaluate_now(
+                &self.pool,
+                &table.name,
+                search_path(&table.schema),
+                self.cfg.query_timeout,
+                cond,
+                Value::Array(payload).to_string(),
+            )
+            .await
         }
         .boxed()
     }
@@ -305,12 +364,12 @@ impl Source for Postgres {
                 .read_only(true)
                 .start()
                 .await?;
-            if let Some(path) = search_path(&table.schema) {
-                tx.batch_execute(&format!("set local search_path = {path}")).await?;
-            }
+            tx.batch_execute(&session_settings(search_path(&table.schema).as_deref(), self.cfg.query_timeout))
+                .await?;
             let snapshot: String = tx.query_one("select pg_current_snapshot()::text", &[]).await?.get(0);
             let wh = if cond.is_empty() { String::new() } else { format!(" where {cond}") };
-            let rows = tx.query(&format!("select to_jsonb(t)::text from {} t{wh}", table.name), &[]).await?;
+            // The row's alias can't be a column's name: a column `t` would otherwise stand for the row.
+            let rows = tx.query(&format!("select to_jsonb({ROW})::text from {} {ROW}{wh}", table.name), &[]).await?;
             tx.commit().await?;
             // A transaction already in the log but not in the snapshot (it committed while the snapshot was
             // taken) must still reach this client: start before it. Later ones are sent again, which is harmless.
@@ -349,6 +408,15 @@ impl Source for Postgres {
     }
 }
 
+/// `set local` for a query that runs a shape's condition: its time limit, and the search path when needed.
+fn session_settings(path: Option<&str>, timeout: Duration) -> String {
+    let mut sql = format!("set local statement_timeout = {};", timeout.as_millis());
+    if let Some(path) = path {
+        sql += &format!("set local search_path = {path};");
+    }
+    sql
+}
+
 /// The search path for a table outside `public`, so a subquery's unqualified table resolves next to it.
 fn search_path(schema: &str) -> Option<String> {
     (schema != "public").then(|| format!("{}, public", ident(schema)))
@@ -374,29 +442,24 @@ fn invisible(snapshot: &str, xid: u32) -> bool {
 
 /// Runs a shape's where on each change's old and new row, in Postgres, so it means exactly what the first load
 /// meant.
-async fn evaluate_now(pool: &Pool, sql_name: &str, path: Option<String>, cond: &str, payload: String) -> Result<Vec<Evaluated>> {
+async fn evaluate_now(pool: &Pool, sql_name: &str, path: Option<String>, timeout: Duration, cond: &str, payload: String) -> Result<Vec<Evaluated>> {
     let record = |col: &str| format!("jsonb_populate_record(null::{sql_name}, x.{col})");
     let sql = format!(
         "select x.i,
            (x.new is not null and exists (select 1 from {rn} where {cond})) as new_in,
            (x.old is not null and exists (select 1 from {ro} where {cond})) as old_in,
-           case when x.new is not null then (select to_jsonb(r) from {rn} r)::text end as new_row,
-           case when x.old is not null then (select to_jsonb(r) from {ro} r)::text end as old_row
+           case when x.new is not null then (select to_jsonb({ROW}) from {rn} {ROW})::text end as new_row,
+           case when x.old is not null then (select to_jsonb({ROW}) from {ro} {ROW})::text end as old_row
          from jsonb_to_recordset($1::text::jsonb) as x(i int, new jsonb, old jsonb) order by x.i",
         rn = record("new"),
         ro = record("old"),
     );
     let mut db = pool.get().await?;
-    let rows = match path {
-        None => db.query(&sql, &[&payload]).await?,
-        Some(path) => {
-            let tx = db.build_transaction().read_only(true).start().await?;
-            tx.batch_execute(&format!("set local search_path = {path}")).await?;
-            let rows = tx.query(&sql, &[&payload]).await?;
-            tx.commit().await?;
-            rows
-        }
-    };
+    // Read-only, like a first load: a condition may call functions, and must never write.
+    let tx = db.build_transaction().read_only(true).start().await?;
+    tx.batch_execute(&session_settings(path.as_deref(), timeout)).await?;
+    let rows = tx.query(&sql, &[&payload]).await?;
+    tx.commit().await?;
     let parse = |s: Option<&str>| s.map(serde_json::from_str::<Row>).transpose();
     rows.iter()
         .map(|r| {
@@ -413,13 +476,95 @@ async fn evaluate_now(pool: &Pool, sql_name: &str, path: Option<String>, cond: &
 
 /// Values from the WAL as JSON, as `to_jsonb` gives them on a first load (with TimeZone=UTC), so a row looks
 /// the same whichever way it reached the client.
-fn values(rel: &Relation, row: TextRow) -> Row {
+fn values(rel: &Relation, row: TextRow, types: &HashMap<u32, Ty>) -> Row {
     let mut out = Map::with_capacity(row.len());
+    let mut i = 0;
     for (name, v) in row {
-        let ty = rel.columns.iter().find(|c| c.name == name).map_or(0, |c| c.type_oid);
-        out.insert(name, v.map_or(Value::Null, |s| typed(ty, s)));
+        // Values come in column order, less the unchanged TOAST ones: the next column by that name.
+        let at = (i..rel.columns.len()).chain(0..i).find(|&k| rel.columns[k].name == name);
+        let oid = at.map_or(0, |k| rel.columns[k].type_oid);
+        i = at.map_or(i, |k| k + 1);
+        let ty = types.get(&oid).copied().unwrap_or(Ty::plain(oid));
+        out.insert(name, v.map_or(Value::Null, |s| json_of(ty, s)));
     }
     out
+}
+
+/// A value of type `ty` in Postgres's text format as `to_jsonb` gives it.
+fn json_of(ty: Ty, s: String) -> Value {
+    match ty.elem {
+        Some((elem, delim)) => array(&s, elem, delim).unwrap_or(Value::String(s)),
+        None => typed(ty.base, s),
+    }
+}
+
+/// An array in Postgres's text format (`{1,2}`, `{{a,"b c"},{NULL,d}}`, `[0:1]={x,y}`) as a JSON array of
+/// `elem` values; `None` when it doesn't parse.
+fn array(s: &str, elem: u32, delim: u8) -> Option<Value> {
+    // Explicit bounds go: to_jsonb drops them too.
+    let s = match s.strip_prefix('[') {
+        Some(_) => &s[s.find('=')? + 1..],
+        None => s,
+    };
+    let b = s.as_bytes();
+    let mut at = 0;
+    let v = array_at(b, &mut at, elem, delim)?;
+    (at == b.len()).then_some(v)
+}
+
+fn array_at(b: &[u8], at: &mut usize, elem: u32, delim: u8) -> Option<Value> {
+    if b.get(*at) != Some(&b'{') {
+        return None;
+    }
+    *at += 1;
+    let mut items = vec![];
+    if b.get(*at) == Some(&b'}') {
+        *at += 1;
+        return Some(Value::Array(items));
+    }
+    loop {
+        match *b.get(*at)? {
+            b'{' => items.push(array_at(b, at, elem, delim)?),
+            b'"' => {
+                *at += 1;
+                let mut v = vec![];
+                loop {
+                    match *b.get(*at)? {
+                        b'"' => break,
+                        b'\\' => {
+                            *at += 1;
+                            v.push(*b.get(*at)?);
+                        }
+                        c => v.push(c),
+                    }
+                    *at += 1;
+                }
+                *at += 1;
+                items.push(typed(elem, String::from_utf8(v).ok()?));
+            }
+            _ => {
+                let start = *at;
+                while !matches!(b.get(*at), Some(&c) if c == delim || c == b'}') {
+                    b.get(*at)?;
+                    *at += 1;
+                }
+                let raw = std::str::from_utf8(&b[start..*at]).ok()?.trim();
+                items.push(if raw.eq_ignore_ascii_case("null") {
+                    Value::Null
+                } else {
+                    typed(elem, raw.to_owned())
+                });
+            }
+        }
+        match *b.get(*at)? {
+            b'}' => {
+                *at += 1;
+                return Some(Value::Array(items));
+            }
+            c if c == delim => *at += 1,
+            _ => return None,
+        }
+    }
 }
 
 pub fn typed(type_oid: u32, s: String) -> Value {
@@ -449,6 +594,19 @@ pub fn typed(type_oid: u32, s: String) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arrays_as_to_jsonb_gives_them() {
+        let text = |s: &str| array(s, 25, b',');
+        assert_eq!(text("{}"), Some(json!([])));
+        assert_eq!(text(r#"{a,"b c","d\"e",NULL,"NULL"}"#), Some(json!(["a", "b c", "d\"e", null, "NULL"])));
+        assert_eq!(array("{{1,2},{3,4}}", 23, b','), Some(json!([[1, 2], [3, 4]])));
+        assert_eq!(array("[0:1]={5,6}", 23, b','), Some(json!([5, 6])));
+        assert_eq!(array("{t,f}", 16, b','), Some(json!([true, false])));
+        assert_eq!(array("{(0,0),(1,1);(2,2),(3,3)}", 603, b';'), Some(json!(["(0,0),(1,1)", "(2,2),(3,3)"])));
+        assert_eq!(text("{a,b"), None);
+        assert_eq!(text("not an array"), None);
+    }
 
     #[test]
     fn snapshot_visibility() {

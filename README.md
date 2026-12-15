@@ -57,11 +57,17 @@ curl 'http://localhost:3100/v1/shape?table=todos&where="owner"=$1&params[1]=ann&
 | `MAX_CHANGES` | `100000` | Changes kept per table |
 | `LONG_POLL_MS` | `20000` | How long a live request waits for a change |
 | `SECRET` | | When set, every request must carry `secret=<value>` |
+| `QUERY_TIMEOUT_MS` | `60000` | The longest a first load or an evaluation of a condition in Postgres may take |
 | `SUBQUERIES` | `index` | MongoDB only: how `$inSelect` rules are followed, `index` or `lookup` ([docs/mongodb.md](docs/mongodb.md)) |
 
 A `mongodb://` or `mongodb+srv://` `DATABASE_URL` serves shapes from MongoDB: `where` is then a query filter in
 JSON, and rules that read other collections use `$inSelect`. See [docs/mongodb.md](docs/mongodb.md), with a
 benchmark of keeping subquery values in Rust against MongoDB's `$lookup`.
+
+`GET /v1/health` answers `{"status":"active"}` once the service has caught up with the database and while its
+stream is up, and 503 with `starting` or `waiting` otherwise. A shape request that fails because the database
+can't answer now gets 503 with `Retry-After`, which clients retry; one the database refuses (a bad condition, a
+missing table) gets 400. Conditions run in read-only transactions.
 
 ## Protocol
 
@@ -110,7 +116,19 @@ Next steps: [docs/roadmap.md](docs/roadmap.md).
   `KEEP_SECONDS` loads its shapes again. A log on disk is the next step.
 - One instance per slot; no cluster.
 - A table's columns are read once; restart after changing a synced table's columns.
+- Arrays, domains and the scalar types come out as `to_jsonb` gives them; a composite-type column comes out as
+  its text form in changes (`(1,x)`), though `to_jsonb` gives an object in first loads.
 - No SSE, no compaction. Responses carry cache headers like Electric's, so a CDN or Varnish can collapse requests.
+
+## Tests
+
+```bash
+cargo test --workspace   # unit tests; the end-to-end ones run when their database is set:
+PG_URL=postgres://postgres:postgres@localhost:5432/postgres \
+MONGO_URL='mongodb://localhost:27017/?directConnection=true' cargo test --workspace
+```
+
+Postgres needs `wal_level=logical`, MongoDB a replica set. Each test makes its own database (and slot).
 
 ## License
 
