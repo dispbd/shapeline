@@ -51,6 +51,12 @@ pub trait Indexed: Send + Sync {
     }
 }
 
+/// A first load: the rows, the position of the change log they are consistent with, and the snapshot they were
+/// read in where the source has one.
+pub type Loaded = (Vec<Row>, Pos, Option<String>);
+/// The rows of a shape read now, and the snapshot they were read in.
+pub type Read = (Vec<Row>, String);
+
 pub trait Source: Send + Sync + 'static {
     /// Checks the database at start; fails with a message that says what to fix.
     fn prepare(&self) -> BoxFuture<'_, Result<()>>;
@@ -79,9 +85,21 @@ pub trait Source: Send + Sync + 'static {
     /// Evaluates the condition in the database, on each change's old and new version.
     fn evaluate<'a>(&'a self, table: &'a Tracked, cond: &'a str, changes: &'a [Arc<Change>], at: Pos) -> BoxFuture<'a, Result<Vec<Evaluated>>>;
 
-    /// The rows of a shape, and the position of the change log they are consistent with.
-    fn first_load<'a>(&'a self, engine: &'a Engine, table: &'a Tracked, cond: &'a str, deps: &'a [(Tracked, String)])
-        -> BoxFuture<'a, Result<(Vec<Row>, Pos)>>;
+    /// The rows of a shape, the position of the change log they are consistent with, and the snapshot they were
+    /// read in where the source has one (see `seen_by`).
+    fn first_load<'a>(&'a self, engine: &'a Engine, table: &'a Tracked, cond: &'a str, deps: &'a [(Tracked, String)]) -> BoxFuture<'a, Result<Loaded>>;
+
+    /// The rows of `table` that match `cond` now, and the snapshot they were read in (see `seen_by`); `None`
+    /// where the source can't say. Rules that read other tables use it to send the rows a change of those
+    /// tables moved in or out of the shape, instead of making clients load it again.
+    fn rows_now<'a>(&'a self, _table: &'a Tracked, _cond: &'a str) -> BoxFuture<'a, Result<Option<Read>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Did a read in `snapshot` (from `rows_now`) already see the change?
+    fn seen_by(&self, _snapshot: &str, _change: &Change) -> bool {
+        true
+    }
 
     /// A shape whose messages the source computes itself (see `Indexed`), or `None` for the general way.
     fn indexed<'a>(&'a self, _engine: &'a Arc<Engine>, _table: &'a Tracked, _cond: &'a str, _at: Pos) -> BoxFuture<'a, Result<Option<Arc<dyn Indexed>>>> {

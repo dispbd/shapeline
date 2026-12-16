@@ -15,7 +15,7 @@ use serde_json::{json, Map, Value};
 use crate::engine::{Change, Engine, Op, Pos, Row, Tracked, LAST};
 use crate::pgoutput::{self, Message, Relation, TextRow};
 use crate::predicate::{self, Predicate};
-use crate::source::{Evaluated, Matcher, Source};
+use crate::source::{Evaluated, Loaded, Matcher, Read, Source};
 use crate::sql::{ident, inline_params, literal, qualified_table};
 use crate::Config;
 
@@ -348,29 +348,10 @@ impl Source for Postgres {
         .boxed()
     }
 
-    fn first_load<'a>(
-        &'a self,
-        engine: &'a Engine,
-        table: &'a Tracked,
-        cond: &'a str,
-        deps: &'a [(Tracked, String)],
-    ) -> BoxFuture<'a, Result<(Vec<Row>, Pos)>> {
+    fn first_load<'a>(&'a self, engine: &'a Engine, table: &'a Tracked, cond: &'a str, deps: &'a [(Tracked, String)]) -> BoxFuture<'a, Result<Loaded>> {
         async move {
             let mut pos: Pos = engine.with_log(table.id, |_, head| (head.0, LAST));
-            let mut db = self.pool.get().await?;
-            let tx = db
-                .build_transaction()
-                .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
-                .read_only(true)
-                .start()
-                .await?;
-            tx.batch_execute(&session_settings(search_path(&table.schema).as_deref(), self.cfg.query_timeout))
-                .await?;
-            let snapshot: String = tx.query_one("select pg_current_snapshot()::text", &[]).await?.get(0);
-            let wh = if cond.is_empty() { String::new() } else { format!(" where {cond}") };
-            // The row's alias can't be a column's name: a column `t` would otherwise stand for the row.
-            let rows = tx.query(&format!("select to_jsonb({ROW})::text from {} {ROW}{wh}", table.name), &[]).await?;
-            tx.commit().await?;
+            let (rows, snapshot) = self.select(table, cond).await?;
             // A transaction already in the log but not in the snapshot (it committed while the snapshot was
             // taken) must still reach this client: start before it. Later ones are sent again, which is harmless.
             // The scan can't stop at the first visible one: transactions become visible in proc array order, not
@@ -394,17 +375,50 @@ impl Source for Postgres {
                     }
                 });
             }
-            let rows = rows
-                .iter()
-                .map(|r| serde_json::from_str::<Row>(r.get::<_, &str>(0)).map_err(Into::into))
-                .collect::<Result<Vec<Row>>>()?;
-            Ok((rows, pos))
+            Ok((rows, pos, Some(snapshot)))
         }
         .boxed()
     }
 
+    fn rows_now<'a>(&'a self, table: &'a Tracked, cond: &'a str) -> BoxFuture<'a, Result<Option<Read>>> {
+        async move {
+            let (rows, snapshot) = self.select(table, cond).await?;
+            Ok(Some((rows, snapshot)))
+        }
+        .boxed()
+    }
+
+    fn seen_by(&self, snapshot: &str, change: &Change) -> bool {
+        !invisible(snapshot, change.xid)
+    }
+
     fn system_id(&self) -> String {
         self.system_id.read().clone()
+    }
+}
+
+impl Postgres {
+    /// The rows of `table` that match `cond`, read in one read-only snapshot, and that snapshot.
+    async fn select(&self, table: &Tracked, cond: &str) -> Result<(Vec<Row>, String)> {
+        let mut db = self.pool.get().await?;
+        let tx = db
+            .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await?;
+        tx.batch_execute(&session_settings(search_path(&table.schema).as_deref(), self.cfg.query_timeout))
+            .await?;
+        let snapshot: String = tx.query_one("select pg_current_snapshot()::text", &[]).await?.get(0);
+        let wh = if cond.is_empty() { String::new() } else { format!(" where {cond}") };
+        // The row's alias can't be a column's name: a column `t` would otherwise stand for the row.
+        let rows = tx.query(&format!("select to_jsonb({ROW})::text from {} {ROW}{wh}", table.name), &[]).await?;
+        tx.commit().await?;
+        let rows = rows
+            .iter()
+            .map(|r| serde_json::from_str::<Row>(r.get::<_, &str>(0)).map_err(Into::into))
+            .collect::<Result<Vec<Row>>>()?;
+        Ok((rows, snapshot))
     }
 }
 
