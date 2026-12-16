@@ -26,7 +26,7 @@ use serde_json::{Map, Value};
 use tracing::{info, warn};
 
 use crate::engine::{Change, Docs, Engine, Op, Pos, Row, Tracked, LAST};
-use crate::source::{Evaluated, Indexed, Matcher, Source};
+use crate::source::{Evaluated, Indexed, Loaded, Matcher, Source};
 use crate::Config;
 pub use filter::Filter;
 
@@ -681,13 +681,7 @@ impl Source for Mongo {
         .boxed()
     }
 
-    fn first_load<'a>(
-        &'a self,
-        engine: &'a Engine,
-        table: &'a Tracked,
-        cond: &'a str,
-        _deps: &'a [(Tracked, String)],
-    ) -> BoxFuture<'a, Result<(Vec<Row>, Pos)>> {
+    fn first_load<'a>(&'a self, engine: &'a Engine, table: &'a Tracked, cond: &'a str, _deps: &'a [(Tracked, String)]) -> BoxFuture<'a, Result<Loaded>> {
         async move {
             let d = filter::from_canonical(cond)?;
             let coll = table_coll(table);
@@ -709,7 +703,7 @@ impl Source for Mongo {
             }
             let f = filter::replace_selects(&d, &mut |i, field, _| doc! { field: { "$in": values[i].clone() } });
             let docs = self.find_at(&coll, f, None, p).await?;
-            Ok((docs.iter().map(to_row).collect(), (p, LAST)))
+            Ok((docs.iter().map(to_row).collect(), (p, LAST), None))
         }
         .boxed()
     }

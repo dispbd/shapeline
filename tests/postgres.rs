@@ -165,18 +165,45 @@ async fn rules_that_read_other_tables() {
     let rule = r#""list" in (select m."list" from "members" m where m."uid" = $1)"#;
     let mut ann = Shape::new(&svc, &[("table", "todos"), ("where", rule), ("params[1]", "ann"), ("deps", deps)]);
     ann.until("first load", |s| s.titles() == titles(&["a"])).await;
-    db.batch_execute("insert into members values (2, 2, 'ann')").await.unwrap();
-    ann.until("joined list 2", |s| s.titles() == titles(&["a", "b"])).await;
+    // A first request after the load starts the shape's log, as a client's live request does.
+    ann.poll(false).await;
+
+    // Joining a list sends its todos, with the transaction that joined, so a client can confirm its write.
+    let xid: i64 = db
+        .query_one("insert into members values (2, 2, 'ann') returning pg_current_xact_id()::text::int8", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let mut sent = vec![];
+    for _ in 0..40 {
+        sent.extend(ann.poll(true).await);
+        if ann.titles() == titles(&["a", "b"]) {
+            break;
+        }
+    }
+    assert_eq!(ann.titles(), titles(&["a", "b"]), "joined list 2");
+    let insert = sent.iter().find(|m| m["value"]["title"] == "b").unwrap();
+    assert_eq!(insert["headers"]["txids"], json!([xid]));
     db.batch_execute("delete from members where id = 1").await.unwrap();
     ann.until("left list 1", |s| s.titles() == titles(&["b"])).await;
-    assert!(ann.refetches >= 2, "each membership change reloads the shape");
-    // Someone else's membership changes nothing for ann.
-    let before = ann.refetches;
-    db.batch_execute("insert into members values (3, 1, 'bob'); insert into todos values (3, 2, 'c')")
+    // A membership and a todo in one transaction.
+    db.batch_execute("begin; insert into members values (3, 3, 'ann'); insert into todos values (4, 3, 'd'); commit")
         .await
         .unwrap();
-    ann.until("a todo of list 2", |s| s.titles() == titles(&["b", "c"])).await;
-    assert_eq!(ann.refetches, before);
+    ann.until("joined list 3", |s| s.titles() == titles(&["b", "d"])).await;
+    // Someone else's membership changes nothing for ann.
+    db.batch_execute("insert into members values (4, 1, 'bob'); insert into todos values (3, 2, 'c')")
+        .await
+        .unwrap();
+    ann.until("a todo of list 2", |s| s.titles() == titles(&["b", "c", "d"])).await;
+    assert_eq!(ann.refetches, 0, "rows move in and out without loading the shape again");
+
+    // A client that joins later loads what is there now, and follows from there.
+    let mut late = Shape::new(&svc, &[("table", "todos"), ("where", rule), ("params[1]", "ann"), ("deps", deps)]);
+    late.until("first load", |s| s.titles() == titles(&["b", "c", "d"])).await;
+    db.batch_execute("delete from members where id = 2").await.unwrap();
+    late.until("left list 2", |s| s.titles() == titles(&["d"])).await;
+    ann.until("left list 2 too", |s| s.titles() == titles(&["d"])).await;
 }
 
 #[tokio::test]

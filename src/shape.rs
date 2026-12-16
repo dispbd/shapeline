@@ -151,9 +151,28 @@ fn reply(handle: &str, body: Value, headers: &[(&'static str, String)], status: 
 }
 
 fn message(key_prefix: &str, pk: &[String], op: &str, value: Row, xid: Option<u32>) -> Value {
+    message_of(key_prefix, pk, op, value, xid.as_slice())
+}
+
+/// A message whose change came with the transactions `xids` (several for rows moved by several changes).
+fn message_of(key_prefix: &str, pk: &[String], op: &str, value: Row, xids: &[u32]) -> Value {
+    let mut headers = json!({ "operation": op });
+    if !xids.is_empty() {
+        headers["txids"] = json!(xids);
+    }
+    json!({ "key": key_of(key_prefix, pk, &value), "value": Value::Object(value), "headers": headers })
+}
+
+/// The primary key's values of a row.
+fn pk_of(pk: &[String], row: &Row) -> Row {
+    pk.iter().map(|c| (c.clone(), row.get(c).cloned().unwrap_or(Value::Null))).collect()
+}
+
+/// The message key of a row: the table's name and the row's primary key.
+fn key_of(key_prefix: &str, pk: &[String], row: &Row) -> String {
     let mut key = key_prefix.to_owned();
     for c in pk {
-        let v = match value.get(c) {
+        let v = match row.get(c) {
             Some(Value::String(s)) => s.clone(),
             Some(Value::Null) | None => String::new(),
             Some(v) => v.to_string(),
@@ -161,11 +180,7 @@ fn message(key_prefix: &str, pk: &[String], op: &str, value: Row, xid: Option<u3
         key.push('/');
         key.push_str(&crate::sql::ident(&v));
     }
-    let mut headers = json!({ "operation": op });
-    if let Some(x) = xid {
-        headers["txids"] = json!([x]);
-    }
-    json!({ "key": key, "value": Value::Object(value), "headers": headers })
+    key
 }
 
 /// The requested columns of `row`, in order (all of a document's fields when `None`); the primary key is always
@@ -297,7 +312,20 @@ async fn serve(s: &Arc<Shapes>, q: &[(String, String)]) -> Result<Response> {
     // ---- first load ----
     if req.offset == "-1" {
         tracing::debug!(table = %req.table, "first load");
-        let (rows, pos) = source.first_load(engine, &table, &cond, &deps).await?;
+        let (rows, pos, snapshot) = source.first_load(engine, &table, &cond, &deps).await?;
+        // A rule that reads other tables starts its log here when it has none, with the rows this client got:
+        // then a change of those tables right after the load moves rows instead of loading the shape again.
+        if let (Some(snapshot), false) = (snapshot, deps.is_empty()) {
+            if !s.logs.lock().contains_key(&base) {
+                let members = Members {
+                    rows: rows.iter().map(|r| (key_of(&table.name, &table.pk, r), pk_of(&table.pk, r))).collect(),
+                    snapshot,
+                    sent: true,
+                };
+                let oids: Vec<u32> = std::iter::once(table.id).chain(deps.iter().map(|(t, _)| t.id)).collect();
+                start_log(s, &base, &table, &cond, columns, &deps, oids, pos, None, Some(members));
+            }
+        }
         let mut body = Vec::with_capacity(rows.len() + 1);
         for row in rows {
             body.push(message(&key_prefix, pk, "insert", project(row, columns), None));
@@ -334,32 +362,17 @@ async fn serve(s: &Arc<Shapes>, q: &[(String, String)]) -> Result<Response> {
         None => {
             // Prepared outside the lock: an indexed rule loads what it reads from the database.
             let indexed = source.indexed(engine, &table, &cond, offset).await?;
-            let mut logs = s.logs.lock();
-            match logs.get(&base) {
-                Some(log) => log.clone(),
-                None => {
-                    let log = Arc::new(ShapeLog {
-                        table: table.clone(),
-                        where_sql: cond.clone(),
-                        indexed,
-                        columns: columns.clone(),
-                        deps: deps.clone(),
-                        update: Default::default(),
-                        changed: watch::Sender::new(0),
-                        wake: Default::default(),
-                        data: RwLock::new(ShapeData {
-                            start: offset,
-                            done: offset,
-                            entries: vec![],
-                            refetch: None,
-                            used: Instant::now(),
-                        }),
-                    });
-                    logs.insert(base.clone(), log.clone());
-                    tokio::spawn(follow(s.clone(), Arc::downgrade(&log), oids.clone()));
-                    log
-                }
-            }
+            // A rule that reads other tables keeps the rows the shape has, to send the rows their changes move.
+            // A source that can't read them makes clients load the shape again instead.
+            let members = match (&indexed, deps.is_empty()) {
+                (None, false) => source.rows_now(&table, &cond).await?.map(|(rows, snapshot)| Members {
+                    rows: rows.into_iter().map(|r| (key_of(&table.name, &table.pk, &r), pk_of(&table.pk, &r))).collect(),
+                    snapshot,
+                    sent: false,
+                }),
+                _ => None,
+            };
+            start_log(s, &base, &table, &cond, columns, &deps, oids.clone(), offset, indexed, members)
         }
     };
     // Subscribe before reading, so new messages between the read and the wait still wake us. Only this shape's
@@ -434,6 +447,47 @@ async fn serve(s: &Arc<Shapes>, q: &[(String, String)]) -> Result<Response> {
     }
 }
 
+/// The shape's log, started at `start` unless it has one already.
+#[allow(clippy::too_many_arguments)]
+fn start_log(
+    s: &Arc<Shapes>,
+    base: &str,
+    table: &Tracked,
+    cond: &str,
+    columns: &Option<Vec<String>>,
+    deps: &[(Tracked, String)],
+    oids: Vec<u32>,
+    start: Pos,
+    indexed: Option<Arc<dyn Indexed>>,
+    members: Option<Members>,
+) -> Arc<ShapeLog> {
+    let mut logs = s.logs.lock();
+    if let Some(log) = logs.get(base) {
+        return log.clone();
+    }
+    let log = Arc::new(ShapeLog {
+        table: table.clone(),
+        where_sql: cond.to_owned(),
+        indexed,
+        columns: columns.clone(),
+        deps: deps.to_vec(),
+        update: Default::default(),
+        changed: watch::Sender::new(0),
+        wake: Default::default(),
+        members: Mutex::new(members),
+        data: RwLock::new(ShapeData {
+            start,
+            done: start,
+            entries: vec![],
+            refetch: None,
+            used: Instant::now(),
+        }),
+    });
+    logs.insert(base.to_owned(), log.clone());
+    tokio::spawn(follow(s.clone(), Arc::downgrade(&log), oids));
+    log
+}
+
 /// The messages of one shape (a table, a condition, columns), computed once for all of its clients.
 pub struct ShapeLog {
     table: Tracked,
@@ -449,6 +503,19 @@ pub struct ShapeLog {
     /// Wakes the log's task for a change that may concern it, when the router knows (see `route`).
     wake: Arc<tokio::sync::Notify>,
     data: RwLock<ShapeData>,
+    /// For a rule that reads other tables, where the source can read the shape's rows (`Source::rows_now`):
+    /// the rows the shape has, so a change of those tables sends the rows it moved in and out.
+    members: Mutex<Option<Members>>,
+}
+
+/// The rows a shape has as of its log's `done`, by key (their primary key's values).
+struct Members {
+    rows: HashMap<String, Row>,
+    /// The snapshot `rows` were last read in: a change of another table that it saw is already in `rows`.
+    snapshot: String,
+    /// Whether the log has the messages for what the snapshot saw. Not when the rows were read for a new log:
+    /// its clients loaded the shape before, so a change in between makes them load again.
+    sent: bool,
 }
 
 struct ShapeData {
@@ -506,7 +573,7 @@ impl ShapeLog {
         let offset = offset.unwrap_or(start);
         let mut news = false;
         if offset < start {
-            let (entries, refetch) = self.evaluate(s, offset, start, None).await?;
+            let (entries, refetch) = self.evaluate(s, offset, start, None, false).await?;
             let mut d = self.data.write();
             d.entries.splice(0..0, entries);
             d.start = offset;
@@ -518,7 +585,7 @@ impl ShapeLog {
             None => (head, None),
         };
         if done < head {
-            let (entries, refetch) = self.evaluate(s, done, head, hits).await?;
+            let (entries, refetch) = self.evaluate(s, done, head, hits, true).await?;
             let mut d = self.data.write();
             news = !entries.is_empty() || refetch.is_some();
             d.entries.extend(entries);
@@ -538,7 +605,9 @@ impl ShapeLog {
     }
 
     /// The messages for the changes in (from, to], and the last change that makes clients load again.
-    async fn evaluate(&self, s: &Arc<Shapes>, from: Pos, to: Pos, hits: Option<Vec<Arc<Change>>>) -> Result<(Vec<(Pos, Arc<[u8]>)>, Option<Pos>)> {
+    /// `ahead` is true for the changes after `done`, which can move rows (see `members`); changes from before
+    /// `start` (for an older client) make clients load again instead.
+    async fn evaluate(&self, s: &Arc<Shapes>, from: Pos, to: Pos, hits: Option<Vec<Arc<Change>>>, ahead: bool) -> Result<(Vec<(Pos, Arc<[u8]>)>, Option<Pos>)> {
         let engine = &s.engine;
         if let Some(ix) = &self.indexed {
             let out = ix.evaluate(engine, from, to, hits).await?;
@@ -559,14 +628,27 @@ impl ShapeLog {
         }
         let range = |id| engine.with_log(id, |log, _| between(&log.changes, from, to));
         let mut refetch = None;
+        let moves = ahead && self.members.lock().is_some();
+        // The transactions whose changes to other tables may have moved rows in or out of the shape.
+        let mut moved: Vec<u32> = vec![];
         // A row that a subquery of the rule reads changed in a way that matters: the shape's rows may differ now.
         for (dep, where_sql) in &self.deps {
             let changes = range(dep.id);
             for chunk in changes.chunks(PAGE) {
                 for e in evaluate(s, dep, where_sql, chunk, to).await?.iter() {
                     let c = &chunk[e.i];
-                    if c.op == Op::Truncate || e.new_in || e.old_in {
-                        refetch = refetch.max(Some(c.pos));
+                    if !(c.op == Op::Truncate || e.new_in || e.old_in) {
+                        continue;
+                    }
+                    let seen = self.members.lock().as_ref().map(|m| (engine.source.seen_by(&m.snapshot, c), m.sent));
+                    match seen {
+                        Some((false, _)) if moves && c.op != Op::Truncate => moved.push(c.xid),
+                        // Already in the rows, and in the log's messages.
+                        Some((true, true)) if moves && c.op != Op::Truncate => {}
+                        _ => {
+                            tracing::debug!(table = %self.table.name, dep = %dep.name, ?seen, moves, ahead, "rows may have moved: clients load again");
+                            refetch = refetch.max(Some(c.pos))
+                        }
                     }
                 }
             }
@@ -576,15 +658,76 @@ impl ShapeLog {
         for chunk in changes.chunks(PAGE) {
             if let Some(t) = chunk.iter().rev().find(|c| c.op == Op::Truncate) {
                 refetch = refetch.max(Some(t.pos));
+                if let Some(m) = self.members.lock().as_mut() {
+                    m.rows.clear();
+                }
             }
             for e in evaluate(s, &self.table, &self.where_sql, chunk, to).await?.iter() {
                 let c = &chunk[e.i];
                 if let Some(m) = self.message_for(c, e.new_in, e.old_in, e.new_row.clone(), e.old_row.clone()) {
                     entries.push((c.pos, m));
                 }
+                if ahead {
+                    self.track_member(c, e);
+                }
             }
         }
+        if !moved.is_empty() {
+            entries.extend(self.moves(engine, to, &mut moved).await?);
+        }
         Ok((entries, refetch))
+    }
+
+    fn pk_of(&self, row: &Row) -> Row {
+        pk_of(&self.table.pk, row)
+    }
+
+    /// Keeps `members` in step with a change of the shape's own table.
+    fn track_member(&self, c: &Change, e: &Evaluated) {
+        let mut members = self.members.lock();
+        let Some(m) = members.as_mut() else { return };
+        let (name, pk) = (&self.table.name, &self.table.pk);
+        if let Some(old) = e.old_row.as_ref().or(c.old.as_ref()) {
+            m.rows.remove(&key_of(name, pk, old));
+        }
+        if e.new_in {
+            if let Some(new) = e.new_row.as_ref().or(c.new.as_ref()) {
+                m.rows.insert(key_of(name, pk, new), self.pk_of(new));
+            }
+        }
+    }
+
+    /// The rows that changes of other tables (by the transactions `xids`) moved into the shape or out of it, as
+    /// messages at `to`, after the changes of the shape's own table there. The rows are read now, so they may
+    /// already show later changes; those changes' own messages follow, and say the same again.
+    async fn moves(&self, engine: &Arc<Engine>, to: Pos, xids: &mut Vec<u32>) -> Result<Vec<(Pos, Arc<[u8]>)>> {
+        let Some((now, snapshot)) = engine.source.rows_now(&self.table, &self.where_sql).await? else {
+            return Ok(vec![]);
+        };
+        xids.retain(|&x| x != 0);
+        xids.sort_unstable();
+        xids.dedup();
+        let (name, pk) = (&self.table.name, &self.table.pk);
+        let now: HashMap<String, Row> = now.into_iter().map(|r| (key_of(name, pk, &r), r)).collect();
+        let mut members = self.members.lock();
+        let Some(m) = members.as_mut() else { return Ok(vec![]) };
+        let mut out = vec![];
+        for (key, row) in &now {
+            if !m.rows.contains_key(key) {
+                let msg = message_of(name, pk, "insert", project(row.clone(), &self.columns), xids);
+                out.push((to, Arc::from(serde_json::to_vec(&msg)?)));
+            }
+        }
+        for (key, row) in &m.rows {
+            if !now.contains_key(key) {
+                let msg = message_of(name, pk, "delete", row.clone(), xids);
+                out.push((to, Arc::from(serde_json::to_vec(&msg)?)));
+            }
+        }
+        m.rows = now.into_iter().map(|(k, r)| (k, self.pk_of(&r))).collect();
+        m.snapshot = snapshot;
+        m.sent = true;
+        Ok(out)
     }
 
     /// The message a change makes for this shape's clients, if any.
