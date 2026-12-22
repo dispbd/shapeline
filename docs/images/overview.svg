@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 320" width="960" height="320" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>shapeline: one change stream in, a log per shape, thousands of live clients out</title>
+  <style>
+    .bg { fill: #ffffff; }
+    .box { fill: #f6f8fa; stroke: #d0d7de; }
+    .core { fill: #fff8f0; stroke: #e8590c; }
+    .stage { fill: #ffffff; stroke: #f0a46b; }
+    .t { fill: #1f2328; }
+    .m { fill: #59636e; }
+    .accent { fill: #e8590c; }
+    .line { stroke: #8c959f; fill: none; }
+    .hot { stroke: #e8590c; fill: none; }
+    .dot { fill: #8c959f; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill: #0d1117; }
+      .box { fill: #161b22; stroke: #30363d; }
+      .core { fill: #1c140d; stroke: #f08c4a; }
+      .stage { fill: #0d1117; stroke: #9a5a2c; }
+      .t { fill: #e6edf3; }
+      .m { fill: #9198a1; }
+      .accent { fill: #f08c4a; }
+      .line { stroke: #6e7681; }
+      .hot { stroke: #f08c4a; }
+      .dot { fill: #6e7681; }
+    }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" class="dot"/>
+    </marker>
+    <marker id="h" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" class="accent"/>
+    </marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="960" height="320" rx="12"/>
+
+  <!-- Sources -->
+  <g>
+    <rect class="box" x="24" y="60" width="150" height="76" rx="10"/>
+    <text class="t" x="99" y="92" text-anchor="middle" font-size="16" font-weight="600">Postgres</text>
+    <text class="m" x="99" y="114" text-anchor="middle" font-size="12">WAL · one slot</text>
+
+    <rect class="box" x="24" y="184" width="150" height="76" rx="10"/>
+    <text class="t" x="99" y="216" text-anchor="middle" font-size="16" font-weight="600">MongoDB</text>
+    <text class="m" x="99" y="238" text-anchor="middle" font-size="12">change stream</text>
+  </g>
+
+  <path class="hot" stroke-width="2" d="M174,98 C204,98 204,160 232,160" marker-end="url(#h)"/>
+  <path class="hot" stroke-width="2" d="M174,222 C204,222 204,160 232,160" marker-end="url(#h)"/>
+
+  <!-- Core -->
+  <rect class="core" x="236" y="24" width="452" height="272" rx="14" stroke-width="2"/>
+  <text class="accent" x="258" y="52" font-size="18" font-weight="700">shapeline</text>
+  <text class="m" x="666" y="52" text-anchor="end" font-size="12">Rust · tokio · axum</text>
+
+  <rect class="stage" x="258" y="80" width="124" height="160" rx="10"/>
+  <text class="t" x="320" y="112" text-anchor="middle" font-size="14" font-weight="600">Change log</text>
+  <text class="m" x="320" y="134" text-anchor="middle" font-size="12">per table</text>
+  <text class="m" x="320" y="152" text-anchor="middle" font-size="12">in memory</text>
+  <g class="accent">
+    <rect x="278" y="176" width="84" height="8" rx="2" opacity="0.35"/>
+    <rect x="278" y="190" width="84" height="8" rx="2" opacity="0.55"/>
+    <rect x="278" y="204" width="84" height="8" rx="2" opacity="0.8"/>
+  </g>
+
+  <path class="hot" stroke-width="2" d="M382,160 L412,160" marker-end="url(#h)"/>
+
+  <rect class="stage" x="416" y="80" width="250" height="160" rx="10"/>
+  <text class="t" x="541" y="108" text-anchor="middle" font-size="14" font-weight="600">Shape logs</text>
+  <text class="m" x="541" y="128" text-anchor="middle" font-size="12">each change evaluated once per shape</text>
+  <g font-size="11">
+    <rect class="box" x="432" y="144" width="218" height="24" rx="6"/>
+    <text class="t" x="442" y="160">todos  where owner = 'ann'</text>
+    <rect class="box" x="432" y="174" width="218" height="24" rx="6"/>
+    <text class="t" x="442" y="190">todos  where list in (my lists)</text>
+    <rect class="box" x="432" y="204" width="218" height="24" rx="6"/>
+    <text class="t" x="442" y="220">issues where project = 42</text>
+  </g>
+  <text class="m" x="462" y="270" text-anchor="middle" font-size="12">Rust fast path · database fallback · rows move in/out on dep changes</text>
+
+  <!-- Fan-out -->
+  <g stroke-width="1.5">
+    <path class="line" d="M666,130 C720,130 720,72 776,72" marker-end="url(#a)"/>
+    <path class="line" d="M666,150 C720,150 720,122 776,122" marker-end="url(#a)"/>
+    <path class="line" d="M666,170 C720,170 720,172 776,172" marker-end="url(#a)"/>
+    <path class="line" d="M666,190 C720,190 720,222 776,222" marker-end="url(#a)"/>
+  </g>
+  <text class="m" x="858" y="270" text-anchor="middle" font-size="12">HTTP long poll</text>
+  <text class="m" x="858" y="286" text-anchor="middle" font-size="12">Electric shape protocol</text>
+
+  <g>
+    <rect class="box" x="780" y="56" width="156" height="32" rx="8"/>
+    <text class="t" x="858" y="77" text-anchor="middle" font-size="13">Electric client</text>
+    <rect class="box" x="780" y="106" width="156" height="32" rx="8"/>
+    <text class="t" x="858" y="127" text-anchor="middle" font-size="13">TanStack DB</text>
+    <rect class="box" x="780" y="156" width="156" height="32" rx="8"/>
+    <text class="t" x="858" y="177" text-anchor="middle" font-size="13">Bolide</text>
+    <rect class="box" x="780" y="206" width="156" height="32" rx="8"/>
+    <text class="t" x="858" y="227" text-anchor="middle" font-size="13">× 5000 clients</text>
+  </g>
+</svg>
