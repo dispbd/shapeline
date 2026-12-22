@@ -45,7 +45,19 @@ async fn fresh_db(name: &str, setup: &str) -> Client {
 }
 
 async fn start(db: &str, port: u16) -> Service {
-    common::start(&db_url(db), port, &[("SLOT", db), ("PUBLICATION", db)]).await
+    start_with(db, port, &[]).await
+}
+
+async fn start_with(db: &str, port: u16, extra: &[(&str, &str)]) -> Service {
+    let mut env = vec![("SLOT", db), ("PUBLICATION", db)];
+    env.extend_from_slice(extra);
+    common::start(&db_url(db), port, &env).await
+}
+
+/// The rows of `todos` whose owner is `owner`, as `id -> title`, read from the database.
+async fn titles_in_db(db: &Client, owner: &str) -> Vec<String> {
+    let rows = db.query("select title from todos where owner = $1 order by title", &[&owner]).await.unwrap();
+    rows.iter().map(|r| r.get::<_, String>(0)).collect()
 }
 
 #[tokio::test]
@@ -139,9 +151,20 @@ async fn conditions_never_write() {
     s.until("first load", |s| s.rows.len() == 1).await;
     db.batch_execute("insert into items values (200)").await.unwrap();
 
+    // Live, so the request waits for the insert to arrive instead of racing it.
     let mut q = s.query.clone();
     q.extend([("offset".into(), s.offset.clone()), ("handle".into(), s.handle.clone().unwrap())]);
-    let res = reqwest::Client::new().get(&s.url).query(&q).send().await.unwrap();
+    // Until the change is in the log, the answer is "up to date".
+    let mut res = None;
+    for _ in 0..50 {
+        let r = reqwest::Client::new().get(&s.url).query(&q).send().await.unwrap();
+        if r.status() != 200 {
+            res = Some(r);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let res = res.expect("the change reaches the service");
     assert_eq!(res.status(), 400, "a condition that writes is refused: {}", res.text().await.unwrap());
     let called: bool = db.query_one("select is_called from calls", &[]).await.unwrap().get(0);
     assert!(!called, "the condition ran in a read-only transaction");
@@ -235,6 +258,334 @@ async fn health_and_errors() {
     assert_eq!(res.status(), 400);
 }
 
+#[tokio::test]
+async fn first_loads_come_in_parts() {
+    if pg_url().is_none() {
+        return;
+    }
+    // A key of two columns, so parts start after a row of values compared the way the index orders them.
+    let db = fresh_db(
+        "sl_pg_chunks",
+        "create table todos (list text, n int, owner text, title text, primary key (list, n));
+         insert into todos select 'l' || (i % 3), i, case when i % 4 = 0 then 'bob' else 'ann' end, 't' || lpad(i::text, 2, '0')
+           from generate_series(1, 20) i;",
+    )
+    .await;
+    let svc = start_with("sl_pg_chunks", 3308, &[("CHUNK_ROWS", "4")]).await;
+    let mut ann = Shape::new(&svc, &[("table", "todos"), ("where", r#""owner" = $1"#), ("params[1]", "ann")]);
+
+    // The first part: 4 rows, not up to date, and an offset that asks for the next part.
+    let first = ann.poll(false).await;
+    assert_eq!(first.len(), 4, "{first:?}");
+    assert!(!ann.up_to_date);
+    assert_eq!(ann.offset, "0_1");
+    // Asking again for a part (a retry) reads it again.
+    let handle = ann.handle.clone();
+    let again = ann.poll(false).await;
+    assert_eq!(again.len(), 4);
+    assert_eq!((ann.offset.as_str(), &ann.handle), ("0_2", &handle));
+    ann.offset = "0_1".into();
+
+    // Changes while the parts load: in a part already read, in one not read yet, and one that moves a row
+    // between them. The client ends up with the database's rows either way.
+    db.batch_execute(
+        "update todos set title = 'first' where (list, n) = ('l0', 3);
+         delete from todos where (list, n) = ('l2', 20);
+         insert into todos values ('l2', 99, 'ann', 'late'), ('l0', 0, 'ann', 'early');
+         update todos set owner = 'ann' where (list, n) = ('l1', 4);",
+    )
+    .await
+    .unwrap();
+    while !ann.up_to_date {
+        ann.poll(false).await;
+        assert!(ann.responses < 20, "the parts never end");
+    }
+    assert_eq!(ann.refetches, 0);
+    // The stream catches up with the changes after the first part.
+    let want = titles_in_db(&db, "ann").await;
+    ann.until("parts and changes", |s| s.titles() == want).await;
+    db.batch_execute("insert into todos values ('l1', 100, 'ann', 'live')").await.unwrap();
+    let want = titles_in_db(&db, "ann").await;
+    ann.until("live after parts", |s| s.titles() == want).await;
+
+    // A part of a load the service doesn't know (another instance, or one restarted): load again.
+    let mut lost = Shape::new(&svc, &[("table", "todos"), ("where", r#""owner" = $1"#), ("params[1]", "ann")]);
+    lost.poll(false).await;
+    lost.offset = "0_7".into();
+    lost.poll(false).await;
+    assert_eq!(lost.refetches, 1);
+
+    // A shape smaller than a part comes in one response.
+    let mut bob = Shape::new(&svc, &[("table", "todos"), ("where", r#""owner" = $1"#), ("params[1]", "bob")]);
+    bob.poll(false).await;
+    assert!(bob.up_to_date);
+    assert_eq!(bob.titles(), titles_in_db(&db, "bob").await);
+}
+
+#[tokio::test]
+async fn offset_now_skips_the_rows() {
+    if pg_url().is_none() {
+        return;
+    }
+    let db = fresh_db(
+        "sl_pg_now",
+        "create table todos (id int primary key, owner text, title text);
+         insert into todos values (1, 'ann', 'a'), (2, 'ann', 'b');",
+    )
+    .await;
+    let svc = start("sl_pg_now", 3309).await;
+    let mut ann = Shape::new(&svc, &[("table", "todos"), ("where", r#""owner" = $1"#), ("params[1]", "ann")]);
+    ann.offset = "now".into();
+    let msgs = ann.poll(false).await;
+    assert_eq!(msgs, vec![json!({ "headers": { "control": "up-to-date" } })]);
+    assert!(ann.up_to_date && ann.handle.is_some());
+    assert!(ann.offset.contains('_') && ann.offset != "now");
+    db.batch_execute("insert into todos values (3, 'ann', 'c'); update todos set title = 'b2' where id = 2")
+        .await
+        .unwrap();
+    // Only what changed after it: the new row, and the update of a row the client never got.
+    ann.until("changes after now", |s| s.titles() == titles(&["b2", "c"])).await;
+
+    // With the handle of a shape the client follows, it keeps the handle.
+    let handle = ann.handle.clone();
+    ann.offset = "now".into();
+    ann.poll(false).await;
+    assert_eq!(ann.handle, handle);
+}
+
+/// Reads server-sent events from a response until `done` holds for the messages so far, for at most 10 s.
+async fn read_events(res: &mut reqwest::Response, done: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+    let mut buf = String::new();
+    let mut msgs = vec![];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !done(&msgs) {
+        let chunk = tokio::time::timeout_at(deadline, res.chunk())
+            .await
+            .expect("events in time")
+            .unwrap()
+            .expect("open");
+        buf.push_str(std::str::from_utf8(&chunk).unwrap());
+        while let Some(i) = buf.find("\n\n") {
+            let event: String = buf.drain(..i + 2).collect();
+            for line in event.lines() {
+                if let Some(data) = line.strip_prefix("data: ") {
+                    msgs.push(serde_json::from_str(data).unwrap());
+                }
+            }
+        }
+    }
+    msgs
+}
+
+fn ops(msgs: &[Value]) -> Vec<String> {
+    msgs.iter()
+        .map(|m| match m["headers"]["operation"].as_str() {
+            Some(op) => format!("{op} {}", m["value"]["title"].as_str().unwrap_or("")),
+            None => m["headers"]["control"].as_str().unwrap_or("").to_owned(),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn live_changes_as_server_sent_events() {
+    if pg_url().is_none() {
+        return;
+    }
+    let db = fresh_db(
+        "sl_pg_sse",
+        "create table todos (id int primary key, owner text, title text);
+         insert into todos values (1, 'ann', 'a');",
+    )
+    .await;
+    let svc = start_with("sl_pg_sse", 3310, &[("SSE_TIMEOUT_MS", "3000")]).await;
+    let mut ann = Shape::new(&svc, &[("table", "todos"), ("where", r#""owner" = $1"#), ("params[1]", "ann")]);
+    ann.until("first load", |s| s.titles() == titles(&["a"])).await;
+
+    let http = reqwest::Client::new();
+    let sse = |offset: String, handle: String| {
+        let mut q: Vec<(String, String)> = ann.query.clone();
+        q.extend([
+            ("offset".into(), offset),
+            ("handle".into(), handle),
+            ("live".into(), "true".into()),
+            ("live_sse".into(), "true".into()),
+        ]);
+        http.get(&ann.url).query(&q).send()
+    };
+    let handle = ann.handle.clone().unwrap();
+    let mut res = sse(ann.offset.clone(), handle.clone()).await.unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.headers()["content-type"], "text/event-stream");
+    assert!(res.headers().contains_key("electric-cursor"));
+    // Up to date at once, then each batch of changes, each ending with up-to-date.
+    let msgs = read_events(&mut res, |m| !m.is_empty()).await;
+    assert_eq!(ops(&msgs), ["up-to-date"]);
+    db.batch_execute("insert into todos values (2, 'ann', 'b'), (3, 'bob', 'x')").await.unwrap();
+    let msgs = read_events(&mut res, |m| m.last().is_some_and(|l| l["headers"]["control"] == "up-to-date")).await;
+    assert_eq!(ops(&msgs), ["insert b", "up-to-date"]);
+    assert!(msgs[0]["headers"]["txids"].is_array());
+    let lsn = msgs[1]["headers"]["global_last_seen_lsn"].as_str().expect("global_last_seen_lsn").to_owned();
+
+    // The response ends after SSE_TIMEOUT_MS; the client resumes from `<global_last_seen_lsn>_0` and gets only
+    // what came after.
+    let end = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(c) = res.chunk().await.unwrap() {
+            assert!(c.starts_with(b":"), "only keep-alives: {c:?}");
+        }
+    });
+    end.await.expect("the response ends");
+    db.batch_execute("update todos set title = 'b2' where id = 2").await.unwrap();
+    let mut res = sse(format!("{lsn}_0"), handle.clone()).await.unwrap();
+    let msgs = read_events(&mut res, |m| m.iter().any(|x| x["headers"]["operation"].is_string())).await;
+    let msgs = if msgs.last().is_some_and(|l| l["headers"]["control"] == "up-to-date") {
+        msgs
+    } else {
+        let mut all = msgs;
+        all.extend(read_events(&mut res, |m| m.last().is_some_and(|l| l["headers"]["control"] == "up-to-date")).await);
+        all
+    };
+    assert_eq!(ops(&msgs), ["update b2", "up-to-date"]);
+
+    // A client whose shape must be loaded again gets the 409 when it connects.
+    let res = sse(format!("{lsn}_0"), "r-0-0".into()).await.unwrap();
+    assert_eq!(res.status(), 409);
+}
+
+#[tokio::test]
+async fn secret_cors_and_metrics() {
+    if pg_url().is_none() {
+        return;
+    }
+    fresh_db("sl_pg_access", "create table items (id int primary key); insert into items values (1)").await;
+    let url = db_url("sl_pg_access");
+    let extra = [
+        ("SLOT", "sl_pg_access"),
+        ("PUBLICATION", "sl_pg_access"),
+        ("SECRET", "s3cret"),
+        ("CORS_ORIGINS", "https://app.example.com"),
+    ];
+    let svc = common::start(&url, 3306, &extra).await;
+    let http = reqwest::Client::new();
+    let shape = format!("{}/v1/shape?table=items&offset=-1", svc.url);
+    assert_eq!(http.get(&shape).send().await.unwrap().status(), 401);
+    assert_eq!(http.get(format!("{shape}&secret=wrong")).send().await.unwrap().status(), 401);
+    assert_eq!(http.get(format!("{shape}&secret=s3cret")).send().await.unwrap().status(), 200);
+    let res = http
+        .get(&shape)
+        .bearer_auth("s3cret")
+        .header("origin", "https://app.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.headers()["access-control-allow-origin"], "https://app.example.com");
+    assert!(res.headers()["access-control-expose-headers"].to_str().unwrap().contains("electric-offset"));
+    // Another origin can't read the answer.
+    let res = http
+        .get(&shape)
+        .bearer_auth("s3cret")
+        .header("origin", "https://evil.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert!(!res.headers().contains_key("access-control-allow-origin"));
+    // A browser's preflight for the Authorization header.
+    let res = http
+        .request(reqwest::Method::OPTIONS, &shape)
+        .header("origin", "https://app.example.com")
+        .header("access-control-request-method", "GET")
+        .header("access-control-request-headers", "authorization")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 204);
+    assert_eq!(res.headers()["access-control-allow-headers"], "authorization");
+    // Probes need no secret; metrics do.
+    assert_eq!(http.get(format!("{}/v1/health", svc.url)).send().await.unwrap().status(), 200);
+    assert_eq!(http.get(format!("{}/metrics", svc.url)).send().await.unwrap().status(), 401);
+    let metrics = http
+        .get(format!("{}/metrics", svc.url))
+        .bearer_auth("s3cret")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    for line in [
+        "shapeline_ready 1",
+        "shapeline_tables 1",
+        "shapeline_requests_total{kind=\"first_load\",status=\"200\"} 3",
+        "shapeline_first_load_duration_seconds_count 3",
+        "shapeline_slot_retained_wal_bytes ",
+        "shapeline_replication_lag_bytes ",
+    ] {
+        assert!(metrics.contains(line), "{line:?} not in\n{metrics}");
+    }
+    drop(svc);
+
+    // Without CORS_ORIGINS, no CORS headers at all.
+    let svc = common::start(&url, 3306, &extra[..2]).await;
+    let res = http.get(&shape).header("origin", "https://app.example.com").send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    assert!(!res.headers().contains_key("access-control-allow-origin"));
+    drop(svc);
+}
+
+#[tokio::test]
+async fn tls_by_sslmode() {
+    if pg_url().is_none() {
+        return;
+    }
+    let db = fresh_db("sl_pg_tls", "create table items (id int primary key); insert into items values (1)").await;
+    let ssl: String = db.query_one("show ssl", &[]).await.unwrap().get(0);
+    if ssl != "on" {
+        eprintln!("tls_by_sslmode: skipped, the test server has ssl=off");
+        return;
+    }
+    let with = |q: &str| format!("{}?{q}", db_url("sl_pg_tls"));
+    let extra = [("SLOT", "sl_pg_tls"), ("PUBLICATION", "sl_pg_tls")];
+    // Encrypted without a trusted CA, like a managed Postgres URL with sslmode=require.
+    let svc = common::start(&with("sslmode=require"), 3307, &extra).await;
+    let mut items = Shape::new(&svc, &[("table", "items")]);
+    items.poll(false).await;
+    db.execute("insert into items values (2)", &[]).await.unwrap();
+    items.until("the insert arrived", |s| s.rows.len() == 2).await;
+    // Both connections, the queries' and the replication stream's, use TLS.
+    let plain: i64 = db
+        .query_one(
+            "select count(*) from pg_stat_activity a join pg_stat_ssl s using (pid)
+             where a.datname = 'sl_pg_tls' and a.pid <> pg_backend_pid() and not s.ssl",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let streams: i64 = db
+        .query_one(
+            "select count(*) from pg_stat_activity a join pg_stat_ssl s using (pid)
+             where a.datname = 'sl_pg_tls' and a.backend_type = 'walsender' and s.ssl",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!((plain, streams), (0, 1), "connections without TLS, TLS replication streams");
+    drop(svc);
+    // verify-full refuses a certificate the system's CAs didn't sign (the test server's is self-signed), and a
+    // missing CA file, at start.
+    let fails = |q: &str| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_shapeline"))
+            .env("DATABASE_URL", with(q))
+            .env("PORT", "3307")
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{q}");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    assert!(fails("sslmode=verify-full").contains("TLS handshake"));
+    assert!(fails("sslmode=verify-full&sslrootcert=/nonexistent/ca.pem").contains("sslrootcert=/nonexistent/ca.pem in DATABASE_URL: no such file"));
+}
 /// An empty directory for the change log on disk.
 fn data_dir(name: &str) -> String {
     let dir = std::env::temp_dir().join(name);
@@ -274,12 +625,13 @@ async fn clients_behind_memory_read_from_disk() {
     .await;
     let dir = data_dir("sl_pg_disk");
     let env = [("SLOT", "sl_pg_disk"), ("PUBLICATION", "sl_pg_disk"), ("DATA_DIR", &dir), ("MAX_CHANGES", "3")];
-    let svc = common::start(&db_url("sl_pg_disk"), 3306, &env).await;
+    let svc = common::start(&db_url("sl_pg_disk"), 3320, &env).await;
     let mut ann = Shape::new(&svc, &[("table", "todos"), ("where", r#""owner" = $1"#), ("params[1]", "ann")]);
     // A condition only Postgres can evaluate.
     let mut long = Shape::new(&svc, &[("table", "todos"), ("where", "length(title) > 2")]);
     ann.until("first load", |s| s.titles() == titles(&["a"])).await;
     long.until("first load", |s| s.rows.is_empty()).await;
+    let (sse_offset, sse_handle) = (ann.offset.clone(), ann.handle.clone().unwrap());
 
     // Many transactions while the clients are away; memory keeps only the last three.
     for i in 2..40 {
@@ -292,6 +644,22 @@ async fn clients_behind_memory_read_from_disk() {
     // With the changes on disk, the database may forget them right away.
     assert!(acked_past_now(&db, "sl_pg_disk").await, "the slot is acknowledged up to what is written");
     tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    // An SSE client from the same offset gets the old changes as events, then goes live.
+    let mut q = ann.query.clone();
+    q.extend([
+        ("offset".into(), sse_offset),
+        ("handle".into(), sse_handle),
+        ("live".into(), "true".into()),
+        ("live_sse".into(), "true".into()),
+    ]);
+    let mut res = reqwest::Client::new().get(&ann.url).query(&q).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let msgs = read_events(&mut res, |m| m.last().is_some_and(|l| l["headers"]["control"] == "up-to-date")).await;
+    let ops = ops(&msgs);
+    assert_eq!(ops.iter().filter(|o| o.starts_with("insert")).count(), 19, "{ops:?}");
+    assert!(ops.contains(&"update a-long".to_string()), "{ops:?}");
+    drop(res);
 
     ann.until("catch up from disk", |s| s.rows.len() == 20).await;
     long.until("catch up from disk", |s| s.rows.len() == 39).await;
@@ -318,7 +686,7 @@ async fn restarts_carry_on_from_disk() {
         ("DATA_DIR", &dir),
         ("MAX_CHANGES", "2"),
     ];
-    let svc = common::start(&db_url("sl_pg_restart"), 3307, &env).await;
+    let svc = common::start(&db_url("sl_pg_restart"), 3321, &env).await;
     let mut s = Shape::new(&svc, &[("table", "todos")]);
     s.until("first load", |s| s.titles() == titles(&["a"])).await;
     // Changes the database forgets before the restart (they are acknowledged), and changes made while it is down.
@@ -330,7 +698,7 @@ async fn restarts_carry_on_from_disk() {
     db.batch_execute("insert into todos values (50, 'down'); delete from todos where id = 2")
         .await
         .unwrap();
-    let svc = common::start(&db_url("sl_pg_restart"), 3307, &env).await;
+    let svc = common::start(&db_url("sl_pg_restart"), 3321, &env).await;
     s.url = format!("{}/v1/shape", svc.url);
     s.until("after the restart", |s| s.rows.len() == 11 && s.titles().contains(&"down".to_string()))
         .await;

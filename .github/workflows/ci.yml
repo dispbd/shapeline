@@ -19,11 +19,14 @@ jobs:
           components: clippy, rustfmt
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      # The end-to-end tests need Postgres with logical replication and a MongoDB replica set. Service
-      # containers can't take server flags, so both run as plain containers.
+      # The end-to-end tests need Postgres with logical replication (and TLS, with the image's self-signed
+      # certificate) and a MongoDB replica set. Service containers can't take server flags, so both run as plain
+      # containers. Each test has a slot of its own, more than the default 10.
       - name: Start Postgres and MongoDB
         run: |
-          docker run -d --name pg -p 5432:5432 -e POSTGRES_PASSWORD=postgres postgres:16 -c wal_level=logical
+          docker run -d --name pg -p 5432:5432 -e POSTGRES_PASSWORD=postgres postgres:16 -c wal_level=logical \
+            -c max_replication_slots=40 -c max_wal_senders=40 \
+            -c ssl=on -c ssl_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem -c ssl_key_file=/etc/ssl/private/ssl-cert-snakeoil.key
           docker run -d --name mongo -p 27017:27017 mongo:8.0 --replSet rs0 --bind_ip_all
           for i in $(seq 60); do docker exec pg pg_isready -U postgres && break; sleep 1; done
           for i in $(seq 60); do docker exec mongo mongosh --quiet --eval 'db.runCommand({ping: 1})' && break; sleep 1; done

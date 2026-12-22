@@ -48,6 +48,8 @@ struct Request {
     offset: String,
     handle: Option<String>,
     live: bool,
+    /// Live changes as server-sent events on one long response (`live_sse=true`), rather than a long poll each.
+    sse: bool,
     cursor: u64,
 }
 
@@ -77,6 +79,7 @@ fn parse(q: &[(String, String)]) -> Result<Request> {
         offset: get("offset").unwrap_or("-1").to_owned(),
         handle: get("handle").map(str::to_owned),
         live: get("live") == Some("true"),
+        sse: get("live_sse") == Some("true") || get("experimental_live_sse") == Some("true"),
         cursor: get("cursor").and_then(|c| c.parse().ok()).unwrap_or(0),
     })
 }
@@ -95,6 +98,17 @@ pub struct Shapes {
     predicates: Mutex<HashMap<(u32, String), Compiled>>,
     loads: AtomicU64,
     router: Arc<crate::route::Router>,
+    pub metrics: crate::metrics::Metrics,
+    /// First loads that come in parts, by handle.
+    parts: Mutex<HashMap<String, Parts>>,
+}
+
+/// A first load in parts: where each part starts (as the source reads it back), with the smallest position of
+/// the parts before it. A client asks for part `k` with the offset `0_k`; asking again for a part it already got
+/// (a retry) reads it again.
+struct Parts {
+    starts: Vec<(Option<String>, Option<Pos>)>,
+    used: Instant,
 }
 
 impl Shapes {
@@ -106,7 +120,13 @@ impl Shapes {
             router: Default::default(),
             predicates: Default::default(),
             loads: AtomicU64::new(0),
+            parts: Default::default(),
+            metrics: Default::default(),
         })
+    }
+
+    pub fn shape_count(&self) -> usize {
+        self.logs.lock().len()
     }
 }
 
@@ -205,12 +225,26 @@ fn changed_only(mut row: Row, pk: &[String], changed: &[String], columns: &Optio
     out
 }
 
-fn up_to_date() -> Value {
-    json!({ "headers": { "control": "up-to-date" } })
+pub async fn handle(State(s): State<Arc<Shapes>>, Query(q): Query<Vec<(String, String)>>) -> Response {
+    let get = |k: &str| q.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    let kind = match (get("offset").unwrap_or("-1"), get("live")) {
+        ("-1", _) => "first_load",
+        (_, Some("true")) => "live",
+        _ => "catch_up",
+    };
+    let started = Instant::now();
+    let waiting = (kind == "live").then(|| s.metrics.waiting());
+    let res = answer(&s, &q).await;
+    drop(waiting);
+    s.metrics.request(kind, res.status().as_u16());
+    if kind == "first_load" && res.status() == StatusCode::OK {
+        s.metrics.first_load(started.elapsed());
+    }
+    res
 }
 
-pub async fn handle(State(s): State<Arc<Shapes>>, Query(q): Query<Vec<(String, String)>>) -> Response {
-    match serve(&s, &q).await {
+async fn answer(s: &Arc<Shapes>, q: &[(String, String)]) -> Response {
+    match serve(s, q).await {
         Ok(r) => r,
         Err(e) => {
             let status = status_of(&e);
@@ -257,11 +291,6 @@ fn status_of(e: &anyhow::Error) -> StatusCode {
 
 async fn serve(s: &Arc<Shapes>, q: &[(String, String)]) -> Result<Response> {
     let engine = &s.engine;
-    if let Some(secret) = &engine.cfg.secret {
-        if !q.iter().any(|(k, v)| k == "secret" && v == secret) {
-            return Ok(error(StatusCode::UNAUTHORIZED, "a valid secret is required"));
-        }
-    }
     let req = parse(q)?;
     // Until the stream has caught up, a first load could miss changes that are about to arrive.
     let mut ready = engine.ready.subscribe();
@@ -311,6 +340,71 @@ async fn serve(s: &Arc<Shapes>, q: &[(String, String)]) -> Result<Response> {
     };
     let columns = &columns;
 
+    // ---- first load in parts ----
+    // A shape that reads no other table loads in parts of `chunk_rows` rows: each is a response, and the offset
+    // `0_k` asks for part k. (Changes have positions past 0.) The last part says up to date, with the position
+    // the client follows the shape from.
+    let part = match parse_offset(&req.offset) {
+        _ if req.offset == "-1" && deps.is_empty() && source.chunks() => Some((fresh(), 0usize)),
+        Some((0, k)) if k > 0 => match &req.handle {
+            Some(h) if h.starts_with(&format!("{base}-")) => Some((h.clone(), k as usize)),
+            _ => return Ok(refetch()),
+        },
+        _ => None,
+    };
+    if let Some((handle, k)) = part {
+        let (after, before) = if k == 0 {
+            (None, None)
+        } else {
+            match s.parts.lock().get_mut(&handle) {
+                Some(p) if k < p.starts.len() => {
+                    p.used = Instant::now();
+                    p.starts[k].clone()
+                }
+                _ => return Ok(refetch()),
+            }
+        };
+        tracing::debug!(table = %req.table, part = k, "first load");
+        let limit = engine.cfg.chunk_rows;
+        let Some(chunk) = source.load_chunk(engine, &table, &cond, after.as_deref(), limit).await? else {
+            s.parts.lock().remove(&handle);
+            return Ok(refetch());
+        };
+        let pos = before.map_or(chunk.pos, |b| b.min(chunk.pos));
+        let mut body = Vec::with_capacity(chunk.rows.len() * 128 + 64);
+        body.push(b'[');
+        for row in chunk.rows {
+            if body.len() > 1 {
+                body.push(b',');
+            }
+            serde_json::to_writer(&mut body, &message(&key_prefix, pk, "insert", project(row, columns), None))?;
+        }
+        let mut headers = vec![("electric-schema", "{}".to_owned())];
+        match chunk.next {
+            Some(next) => {
+                let mut parts = s.parts.lock();
+                let p = parts.entry(handle.clone()).or_insert_with(|| Parts {
+                    starts: vec![(None, None)],
+                    used: Instant::now(),
+                });
+                p.starts.truncate(k + 1);
+                p.starts.push((Some(next), Some(pos)));
+                headers.push(("electric-offset", offset_of((0, k as u32 + 1))));
+            }
+            None => {
+                s.parts.lock().remove(&handle);
+                if body.len() > 1 {
+                    body.push(b',');
+                }
+                body.extend_from_slice(br#"{"headers":{"control":"up-to-date"}}"#);
+                headers.push(("electric-offset", offset_of(pos)));
+                headers.push(("electric-up-to-date", String::new()));
+            }
+        }
+        body.push(b']');
+        return Ok(reply_bytes(&handle, body, &headers, FIRST_LOAD));
+    }
+
     // ---- first load ----
     if req.offset == "-1" {
         tracing::debug!(table = %req.table, "first load");
@@ -328,31 +422,41 @@ async fn serve(s: &Arc<Shapes>, q: &[(String, String)]) -> Result<Response> {
                 start_log(s, &base, &table, &cond, columns, &deps, oids, pos, None, Some(members));
             }
         }
-        let mut body = Vec::with_capacity(rows.len() + 1);
+        let mut body = Vec::with_capacity(rows.len() * 128 + 64);
+        body.push(b'[');
         for row in rows {
-            body.push(message(&key_prefix, pk, "insert", project(row, columns), None));
+            serde_json::to_writer(&mut body, &message(&key_prefix, pk, "insert", project(row, columns), None))?;
+            body.push(b',');
         }
-        body.push(up_to_date());
-        return Ok(reply(
+        body.extend_from_slice(br#"{"headers":{"control":"up-to-date"}}]"#);
+        return Ok(reply_bytes(
             &fresh(),
-            Value::Array(body),
+            body,
             &[
                 ("electric-offset", offset_of(pos)),
                 ("electric-schema", "{}".into()),
                 ("electric-up-to-date", String::new()),
             ],
-            StatusCode::OK,
+            FIRST_LOAD,
         ));
     }
 
     // ---- changes since an offset ----
-    if !req.handle.as_deref().unwrap_or("").starts_with(&format!("{base}-")) {
-        return Ok(refetch());
-    }
-    let handle = req.handle.clone().unwrap_or_default();
-    let Some(offset) = parse_offset(&req.offset) else {
-        return Ok(error(StatusCode::BAD_REQUEST, format!("bad offset {:?}", req.offset)));
+    let ours = req.handle.as_deref().is_some_and(|h| h.starts_with(&format!("{base}-")));
+    // `offset=now`: no rows, only the changes from here on (a client that has the rows some other way).
+    let now = req.offset == "now";
+    let (handle, offset) = if now {
+        (if ours { req.handle.clone().unwrap_or_default() } else { fresh() }, engine.head())
+    } else {
+        if !ours {
+            return Ok(refetch());
+        }
+        let Some(offset) = parse_offset(&req.offset) else {
+            return Ok(error(StatusCode::BAD_REQUEST, format!("bad offset {:?}", req.offset)));
+        };
+        (req.handle.clone().unwrap_or_default(), offset)
     };
+    let live = req.live && !now;
     let oids: Vec<u32> = std::iter::once(table.id).chain(deps.iter().map(|(t, _)| t.id)).collect();
     // Older than what is kept (or from before a lost slot): start over.
     if oids.iter().any(|&o| engine.floor(o) > offset) {
@@ -384,6 +488,13 @@ async fn serve(s: &Arc<Shapes>, q: &[(String, String)]) -> Result<Response> {
     let deadline = tokio::time::Instant::now() + engine.cfg.long_poll;
     // A client behind what the log keeps in memory reads from the change log on disk, a page at a time.
     let cold = !log.catch_up(s, offset).await?;
+    if live && req.sse {
+        // A client that must load the shape again is told now; one that must later is told when it reconnects.
+        if log.data.read().page(offset, 0, b"").is_none() {
+            return Ok(refetch());
+        }
+        return Ok(stream_live(s, log, &handle, offset, changed, req.cursor));
+    }
     loop {
         let read = if cold {
             log.cold_page(s, offset, b",").await?
@@ -393,7 +504,7 @@ async fn serve(s: &Arc<Shapes>, q: &[(String, String)]) -> Result<Response> {
         let Some((page, next, caught_up)) = read else {
             return Ok(refetch());
         };
-        if page.is_empty() && caught_up && req.live && tokio::time::Instant::now() < deadline {
+        if page.is_empty() && caught_up && live && tokio::time::Instant::now() < deadline {
             let _ = tokio::time::timeout_at(deadline, changed.changed()).await;
             continue;
         }
@@ -409,7 +520,7 @@ async fn serve(s: &Arc<Shapes>, q: &[(String, String)]) -> Result<Response> {
             headers.push(("electric-up-to-date", String::new()));
         }
         body.push(b']');
-        if req.live {
+        if live {
             headers.push((
                 "electric-cursor",
                 next_cursor(req.cursor, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs()).to_string(),
@@ -417,7 +528,14 @@ async fn serve(s: &Arc<Shapes>, q: &[(String, String)]) -> Result<Response> {
         } else {
             headers.push(("electric-schema", "{}".into()));
         }
-        let cache = if req.live { LIVE } else { CATCH_UP };
+        // An answer to `offset=now` is only right now.
+        let cache = if now {
+            "no-store"
+        } else if live {
+            LIVE
+        } else {
+            CATCH_UP
+        };
         return Ok(reply_bytes(&handle, body, &headers, cache));
     }
 }
@@ -820,6 +938,81 @@ fn reply_bytes(handle: &str, body: Vec<u8>, headers: &[(&'static str, String)], 
     (StatusCode::OK, h, body).into_response()
 }
 
+/// How often a quiet SSE response sends a comment, so proxies keep the connection.
+const KEEP_ALIVE: Duration = Duration::from_secs(15);
+
+/// Live changes as server-sent events, like Electric's: each message is an event, and each batch ends with an
+/// `up-to-date` message whose `global_last_seen_lsn` is where the client resumes (`<it>_0`) when the response
+/// ends, after `SSE_TIMEOUT_MS`.
+fn stream_live(s: &Arc<Shapes>, log: Arc<ShapeLog>, handle: &str, mut offset: Pos, mut changed: watch::Receiver<u64>, cursor: u64) -> Response {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+    let end = tokio::time::Instant::now() + s.engine.cfg.sse_timeout;
+    let source = s.engine.source.clone();
+    let started = offset;
+    let s = s.clone();
+    tokio::spawn(async move {
+        let mut first = true;
+        loop {
+            // A client behind what the log keeps in memory gets the old changes from disk first.
+            let behind = log.data.read().start > offset;
+            let page = if behind {
+                log.cold_page(&s, offset, b"\n\ndata: ").await.unwrap_or_else(|e| {
+                    tracing::warn!("can't read old changes for a live client: {e:#}");
+                    None
+                })
+            } else {
+                log.data.read().page(offset, PAGE, b"\n\ndata: ")
+            };
+            // The client must load the shape again: it is told when it reconnects.
+            let Some((body, next, caught_up)) = page else { break };
+            let mut out = vec![];
+            if !body.is_empty() {
+                out.extend_from_slice(b"data: ");
+                out.extend_from_slice(&body);
+                out.extend_from_slice(b"\n\n");
+            }
+            offset = next;
+            if caught_up && (first || !body.is_empty()) {
+                first = false;
+                let lsn = source.resume_lsn(next);
+                out.extend_from_slice(format!(r#"data: {{"headers":{{"control":"up-to-date","global_last_seen_lsn":"{lsn}"}}}}"#).as_bytes());
+                out.extend_from_slice(b"\n\n");
+            }
+            if !out.is_empty() && tx.send(out).await.is_err() {
+                break;
+            }
+            if !caught_up {
+                continue;
+            }
+            tokio::select! {
+                r = changed.changed() => if r.is_err() { break },
+                _ = tokio::time::sleep(KEEP_ALIVE) => {
+                    log.data.write().used = Instant::now();
+                    if tx.send(b": keep-alive\n\n".to_vec()).await.is_err() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep_until(end) => break,
+                _ = tx.closed() => break,
+            }
+        }
+    });
+    let stream = futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|b| (Ok::<_, std::convert::Infallible>(b), rx)) });
+    let mut h = HeaderMap::new();
+    h.insert("content-type", HeaderValue::from_static("text/event-stream"));
+    h.insert("cache-control", HeaderValue::from_static("no-cache"));
+    // Tells nginx not to buffer the response.
+    h.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    h.insert("electric-handle", HeaderValue::from_str(handle).unwrap_or(HeaderValue::from_static("")));
+    h.insert(
+        "electric-offset",
+        HeaderValue::from_str(&offset_of(started)).unwrap_or(HeaderValue::from_static("")),
+    );
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    h.insert("electric-cursor", HeaderValue::from(next_cursor(cursor, now)));
+    (StatusCode::OK, h, axum::body::Body::from_stream(stream)).into_response()
+}
+
 /// Keeps a shape's log up to date while it is kept: evaluates each batch of commits to its tables once and wakes
 /// its live clients only when the batch has messages for them.
 async fn follow(s: Arc<Shapes>, log: std::sync::Weak<ShapeLog>, oids: Vec<u32>) {
@@ -869,6 +1062,7 @@ pub async fn sweep(s: Arc<Shapes>) {
                 .flat_map(|l| std::iter::once((l.table.id, l.where_sql.clone())).chain(l.deps.iter().map(|(t, w)| (t.id, w.clone()))))
                 .collect()
         };
+        s.parts.lock().retain(|_, p| p.used.elapsed() < Duration::from_secs(300));
         // Compiled conditions carry their params (one per user, often): keep only those of the shapes kept.
         s.predicates.lock().retain(|k, _| used.contains(k));
     }

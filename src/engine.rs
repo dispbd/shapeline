@@ -140,6 +140,14 @@ impl Tracked {
 
 type TrackFuture = Shared<BoxFuture<'static, Result<Tracked, Arc<anyhow::Error>>>>;
 
+/// What `/metrics` reports about the change log.
+pub struct Stats {
+    pub head: u64,
+    pub tables: usize,
+    pub changes: usize,
+    pub oldest: Option<Duration>,
+}
+
 pub struct Engine {
     pub cfg: Config,
     pub source: Arc<dyn Source>,
@@ -289,6 +297,22 @@ impl Engine {
     /// How far one read of old changes goes from `after`: to the end of the segment on disk that holds them.
     pub fn chunk_end(&self, after: Pos) -> Option<Pos> {
         self.disk.as_ref()?.chunk_end(after)
+    }
+
+    /// The furthest position the database has said it reached, or the head when that is further.
+    pub fn seen(&self) -> u64 {
+        let st = self.state.read();
+        st.seen.max(st.head.0)
+    }
+
+    pub fn stats(&self) -> Stats {
+        let st = self.state.read();
+        Stats {
+            head: st.head.0,
+            tables: st.logs.len(),
+            changes: st.logs.values().map(|l| l.changes.len()).sum(),
+            oldest: st.logs.values().filter_map(|l| l.changes.front()).map(|c| c.at.elapsed()).max(),
+        }
     }
 
     /// Follows the source for as long as the service runs, reconnecting with a growing delay.

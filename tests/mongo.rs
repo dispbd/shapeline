@@ -190,6 +190,42 @@ async fn resumes_after_restart() {
 }
 
 #[tokio::test]
+async fn first_loads_come_in_parts() {
+    if mongo_url().is_none() {
+        return;
+    }
+    let db = fresh_db("sl_chunks", &["todos"]).await;
+    let todos = db.collection::<Document>("todos");
+    // Keys of mixed types: the parts follow the index's order across BSON types.
+    let mut docs: Vec<Document> = (1..=9).map(|i| doc! { "_id": i, "owner": "ann", "title": format!("n{i}") }).collect();
+    docs.extend((1..=4).map(|i| doc! { "_id": format!("s{i}"), "owner": "ann", "title": format!("s{i}") }));
+    docs.push(doc! { "_id": 100, "owner": "bob", "title": "bob" });
+    todos.insert_many(docs).await.unwrap();
+    let svc = start("sl_chunks", 3206, &[("CHUNK_ROWS", "4")]).await;
+    let mut ann = Shape::new(&svc, &[("table", "todos"), ("where", r#"{"owner": "$1"}"#), ("params[1]", "ann")]);
+    let first = ann.poll(false).await;
+    assert_eq!(first.len(), 4);
+    assert_eq!(ann.offset, "0_1");
+    // Changes while the parts load: every part is read in the first one's snapshot, and the changes follow.
+    todos.update_one(doc! { "_id": 9 }, doc! { "$set": { "title": "n9b" } }).await.unwrap();
+    todos.delete_one(doc! { "_id": "s4" }).await.unwrap();
+    todos.insert_one(doc! { "_id": "s5", "owner": "ann", "title": "s5" }).await.unwrap();
+    while !ann.up_to_date {
+        ann.poll(false).await;
+        assert!(ann.responses < 10, "the parts never end");
+    }
+    assert_eq!(ann.responses, 4, "13 rows in parts of 4");
+    let mut want: Vec<String> = (1..=8).map(|i| format!("n{i}")).collect();
+    want.extend(["n9".into(), "s1".into(), "s2".into(), "s3".into(), "s4".into()]);
+    want.sort();
+    assert_eq!(ann.titles(), want, "the rows as of the first part");
+    want.retain(|t| t != "n9" && t != "s4");
+    want.extend(["n9b".into(), "s5".into()]);
+    want.sort();
+    ann.until("changes after the parts", |s| s.titles() == want).await;
+}
+
+#[tokio::test]
 async fn subqueries_with_many_values() {
     if mongo_url().is_none() {
         return;
@@ -209,7 +245,7 @@ async fn subqueries_with_many_values() {
         ])
         .await
         .unwrap();
-    let svc = start("sl_many", 3206, &[]).await;
+    let svc = start("sl_many", 3208, &[]).await;
     let rule = r#"{"list": {"$inSelect": {"from": "members", "select": "list", "where": {"user": "$1"}}}}"#;
     let mut ann = Shape::new(&svc, &[("table", "todos"), ("where", rule), ("params[1]", "ann")]);
     // One first load, however long a debug build takes over 50 MB of values.
@@ -228,7 +264,7 @@ async fn clients_behind_memory_read_from_disk() {
     let _ = std::fs::remove_dir_all(&dir);
     let dir = dir.to_string_lossy().into_owned();
     let env = [("DATA_DIR", dir.as_str()), ("MAX_CHANGES", "3")];
-    let svc = start("sl_disk", 3207, &env).await;
+    let svc = start("sl_disk", 3209, &env).await;
     let mut s = Shape::new(&svc, &[("table", "todos"), ("where", r#"{"owner": "ann"}"#)]);
     s.until("first load", |s| s.rows.is_empty()).await;
     for i in 0..30 {
@@ -250,7 +286,7 @@ async fn clients_behind_memory_read_from_disk() {
     // And after a restart, with changes made while the service was down.
     drop(svc);
     todos.delete_one(doc! { "_id": 3 }).await.unwrap();
-    let svc = start("sl_disk", 3207, &env).await;
+    let svc = start("sl_disk", 3209, &env).await;
     s.url = format!("{}/v1/shape", svc.url);
     s.until("after the restart", |s| s.rows.len() == 19).await;
     assert_eq!(s.refetches, 0);

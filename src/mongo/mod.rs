@@ -26,7 +26,7 @@ use serde_json::{Map, Value};
 use tracing::{info, warn};
 
 use crate::engine::{Change, Docs, Engine, Op, Pos, Row, Tracked, LAST};
-use crate::source::{Evaluated, Indexed, Loaded, Matcher, Source};
+use crate::source::{Chunk, Evaluated, Indexed, Loaded, Matcher, Source};
 use crate::Config;
 pub use filter::Filter;
 
@@ -120,6 +120,17 @@ fn base64(bytes: &[u8]) -> String {
 }
 
 /// The `snapshot` read concern at a position of the change log.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| s.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok()))
+        .collect()
+}
+
 fn at(p: u64) -> Document {
     doc! { "level": "snapshot", "atClusterTime": timestamp_of(p) }
 }
@@ -732,6 +743,61 @@ impl Source for Mongo {
                 self.find_at(&coll, f, None, p).await?
             };
             Ok((docs.iter().map(to_row).collect(), (p, LAST), None))
+        }
+        .boxed()
+    }
+
+    fn chunks(&self) -> bool {
+        true
+    }
+
+    fn load_chunk<'a>(
+        &'a self,
+        engine: &'a Engine,
+        table: &'a Tracked,
+        cond: &'a str,
+        after: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Option<Chunk>>> {
+        async move {
+            // Every part is read at the first one's cluster time, while MongoDB keeps its snapshot history.
+            let (p, last) = match after {
+                None => (self.read_position(engine).await?, None),
+                Some(a) => {
+                    let c = bson::from_slice::<Document>(&unhex(a).context("bad chunk offset")?)?;
+                    (c.get_i64("at")? as u64, c.get("id").cloned())
+                }
+            };
+            let coll = table_coll(table);
+            let mut cmd = doc! {
+                "find": &coll,
+                "filter": filter::from_canonical(cond)?,
+                "sort": { "_id": 1 },
+                "hint": { "_id": 1 },
+                "limit": (limit + 1) as i64,
+                "batchSize": 100_000,
+                "readConcern": at(p),
+            };
+            // `min` bounds the index scan by the index's own order, which `$gt` would not across BSON types.
+            if let Some(id) = &last {
+                cmd.insert("min", doc! { "_id": id.clone() });
+            }
+            let docs: Vec<Document> = match self.db.run_cursor_command(cmd).await {
+                Ok(cursor) => cursor.try_collect().await?,
+                Err(e) if matches!(e.kind.as_ref(), mongodb::error::ErrorKind::Command(c) if c.code == 239) => return Ok(None),
+                Err(e) => return Err(anyhow::Error::from(e).context(format!("can't read {coll}"))),
+            };
+            let skip = usize::from(last.is_some() && docs.first().and_then(|d| d.get("_id")) == last.as_ref());
+            let docs: Vec<Document> = docs.into_iter().skip(skip).take(limit).collect();
+            let next = match docs.last() {
+                Some(d) if docs.len() == limit => Some(hex(&bson::to_vec(&doc! { "at": p as i64, "id": d.get("_id").cloned().unwrap_or(Bson::Null) })?)),
+                _ => None,
+            };
+            Ok(Some(Chunk {
+                rows: docs.iter().map(to_row).collect(),
+                pos: (p, LAST),
+                next,
+            }))
         }
         .boxed()
     }
