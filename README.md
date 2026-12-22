@@ -9,8 +9,8 @@ against it unchanged.
 What it adds to that protocol: **rules that read other tables.** A shape like "the todos of the lists I'm a
 member of" is `list_id in (select list_id from members where user_id = $1)`. Electric doesn't follow the
 `members` table, so such a shape goes stale when a membership changes. shapeline is told which rows of
-`members` the rule reads (`deps`, below), notices when one of them changes, and has the shape's clients load it
-again.
+`members` the rule reads (`deps`, below), notices when one of them changes, and sends the rows that change
+moved into or out of the shape, tagged with the transaction that moved them.
 
 Status: proof of concept. It was written to answer one question for the [Bolide](https://github.com/dispbd/bolide)
 framework: is a sync engine in its own process, in Rust, worth having next to Electric and Bolide's in-app
@@ -82,8 +82,12 @@ where   = "list_id" in (select m."list_id" from "members" m where m."user_id" = 
 deps    = [{"table": "members", "where": "\"user_id\" = $1", "params": ["ann"]}]
 ```
 
-When a change to `members` matches its condition (before or after the change), clients of the shape get
-`409 must-refetch` and load it again. An unqualified table in a condition is looked up in the shape table's
+When a change to `members` matches its condition (before or after the change), shapeline reads the shape's
+rows again, once for all its clients, and sends the difference: inserts for rows that entered, deletes for rows
+that left, each carrying the `txids` of the transaction that caused it, so a client waiting to confirm its own
+write (joining a list) sees it at once. A change already visible to the read the shape was loaded with is not
+counted twice. Where the source can't read the rows that way (MongoDB, whose `$inSelect` rules have their own index), clients get
+`409 must-refetch` and load the shape again. An unqualified table in a condition is looked up in the shape table's
 schema first.
 
 **Trust model.** Like Electric, shapeline takes the condition from the request, so it belongs behind your
