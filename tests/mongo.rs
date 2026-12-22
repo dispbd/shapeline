@@ -109,7 +109,9 @@ async fn filters_mongodb_evaluates() {
     s.until("regex move out", |s| s.rows.is_empty()).await;
 }
 
-async fn subquery_rule(db_name: &str, port: u16, strategy: &str) -> usize {
+/// Follows a rule whose subquery picks ann's memberships with `who`, through joins and leaves. Returns how many
+/// times the client had to load the shape again.
+async fn subquery_rule(db_name: &str, port: u16, strategy: &str, who: &str) -> usize {
     let db = fresh_db(db_name, &["todos", "members"]).await;
     let (todos, members) = (db.collection::<Document>("todos"), db.collection::<Document>("members"));
     members
@@ -125,8 +127,8 @@ async fn subquery_rule(db_name: &str, port: u16, strategy: &str) -> usize {
         .await
         .unwrap();
     let svc = start(db_name, port, &[("SUBQUERIES", strategy)]).await;
-    let rule = r#"{"list": {"$inSelect": {"from": "members", "select": "list", "where": {"user": "$1"}}}}"#;
-    let mut ann = Shape::new(&svc, &[("table", "todos"), ("where", rule), ("params[1]", "ann")]);
+    let rule = format!(r#"{{"list": {{"$inSelect": {{"from": "members", "select": "list", "where": {who}}}}}}}"#);
+    let mut ann = Shape::new(&svc, &[("table", "todos"), ("where", &rule), ("params[1]", "ann")]);
     ann.until("first load", |s| s.titles() == titles(&["a"])).await;
 
     todos.insert_one(doc! { "_id": 4, "list": 1, "title": "d" }).await.unwrap();
@@ -146,6 +148,26 @@ async fn subquery_rule(db_name: &str, port: u16, strategy: &str) -> usize {
     members.update_one(doc! { "_id": 2 }, doc! { "$set": { "list": 1 } }).await.unwrap();
     todos.update_one(doc! { "_id": 2 }, doc! { "$set": { "title": "b2" } }).await.unwrap();
     ann.until("update", |s| s.titles() == titles(&["b2", "c", "e", "f"])).await;
+
+    // Joins list 3 and adds a todo to it in one transaction.
+    let mut session = db.client().start_session().await.unwrap();
+    session.start_transaction().await.unwrap();
+    members
+        .insert_one(doc! { "_id": 4, "user": "ann", "list": 3 })
+        .session(&mut session)
+        .await
+        .unwrap();
+    todos
+        .insert_one(doc! { "_id": 7, "list": 3, "title": "g" })
+        .session(&mut session)
+        .await
+        .unwrap();
+    session.commit_transaction().await.unwrap();
+    ann.until("join with a todo", |s| s.titles() == titles(&["b2", "c", "e", "f", "g"])).await;
+
+    // A client that comes now loads the same rows.
+    let mut late = Shape::new(&svc, &[("table", "todos"), ("where", &rule), ("params[1]", "ann")]);
+    late.until("late first load", |s| s.titles() == titles(&["b2", "c", "e", "f", "g"])).await;
     ann.refetches
 }
 
@@ -154,7 +176,7 @@ async fn subqueries_by_index() {
     if mongo_url().is_none() {
         return;
     }
-    let refetches = subquery_rule("sl_index", 3203, "index").await;
+    let refetches = subquery_rule("sl_index", 3203, "index", r#"{"user": "$1"}"#).await;
     assert_eq!(refetches, 0, "the index moves rows instead of reloading the shape");
 }
 
@@ -163,8 +185,20 @@ async fn subqueries_by_lookup() {
     if mongo_url().is_none() {
         return;
     }
-    let refetches = subquery_rule("sl_lookup", 3204, "lookup").await;
-    assert!(refetches >= 2, "membership changes make clients load again");
+    let refetches = subquery_rule("sl_lookup", 3204, "lookup", r#"{"user": "$1"}"#).await;
+    assert_eq!(refetches, 0, "the rows that membership changes move are sent instead of reloading the shape");
+}
+
+#[tokio::test]
+async fn subqueries_the_index_cant_follow() {
+    if mongo_url().is_none() {
+        return;
+    }
+    // `$regex` isn't evaluated in the service, so this rule isn't indexed: MongoDB evaluates it, and the shape
+    // keeps its rows to send the ones that move.
+    let who = r#"{"$or": [{"user": "$1"}, {"user": {"$regex": "^nobody$"}}]}"#;
+    let refetches = subquery_rule("sl_unindexed", 3210, "index", who).await;
+    assert_eq!(refetches, 0, "the rows that membership changes move are sent instead of reloading the shape");
 }
 
 #[tokio::test]

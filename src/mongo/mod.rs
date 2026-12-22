@@ -26,7 +26,7 @@ use serde_json::{Map, Value};
 use tracing::{info, warn};
 
 use crate::engine::{Change, Docs, Engine, Op, Pos, Row, Tracked, LAST};
-use crate::source::{Chunk, Evaluated, Indexed, Loaded, Matcher, Source};
+use crate::source::{Chunk, Evaluated, Indexed, Loaded, Matcher, Read, Source};
 use crate::Config;
 pub use filter::Filter;
 
@@ -542,6 +542,66 @@ impl Mongo {
         }
     }
 
+    /// The documents of a shape as of the position `p`: each subquery read in the same snapshot, then the
+    /// collection with their values in the filter.
+    async fn read_shape(&self, table: &Tracked, d: &Document, p: u64) -> Result<Vec<Document>> {
+        let coll = table_coll(table);
+        let mut values = vec![];
+        for s in filter::selects(d) {
+            let docs = self.find_at(&s.from, s.where_.clone(), Some(doc! { &s.select: 1 }), p).await?;
+            let mut seen = std::collections::HashSet::new();
+            let mut vs = vec![];
+            for doc in &docs {
+                for v in filter::selected(doc, &s.select) {
+                    if seen.insert(filter::Key::of(&v)) {
+                        vs.push(v);
+                    }
+                }
+            }
+            values.push(vs);
+        }
+        // A long list would make a command past MongoDB's 16 MB limit: the longest one, if the filter only
+        // grows with it, is split into parts, and the documents of each part joined.
+        let grows = filter::select_grows(d);
+        let longest = (0..values.len()).filter(|&i| grows[i]).max_by_key(|&i| bson_size(&values[i]));
+        let parts: Vec<Vec<Bson>> = match longest {
+            Some(i) if bson_size(&values[i]) > IN_BYTES => split_values(&values[i], IN_BYTES),
+            _ => vec![],
+        };
+        let docs = if parts.len() > 1 {
+            let i = longest.expect("split");
+            let mut seen = std::collections::HashSet::new();
+            let mut docs = vec![];
+            for part in parts {
+                let f = filter::replace_selects(d, &mut |j, field, _| {
+                    let vs = if j == i { part.clone() } else { values[j].clone() };
+                    doc! { field: { "$in": vs } }
+                });
+                for doc in self.find_at(&coll, f, None, p).await? {
+                    // A document whose field has values in two parts matches both.
+                    if seen.insert(doc.get("_id").map(filter::Key::of)) {
+                        docs.push(doc);
+                    }
+                }
+            }
+            docs
+        } else {
+            let f = filter::replace_selects(d, &mut |i, field, _| doc! { field: { "$in": values[i].clone() } });
+            self.find_at(&coll, f, None, p).await?
+        };
+        Ok(docs)
+    }
+
+    /// Whether `indexed` follows the rule `d` with an index (see `index::Index::load`).
+    fn indexable(&self, d: &Document) -> bool {
+        let selects = filter::selects(d);
+        if self.cfg.subqueries != "index" || selects.is_empty() {
+            return false;
+        }
+        let ordered = |coll: &str| self.collections.read().get(coll).is_none_or(|(_, o)| *o);
+        selects.iter().all(|s| Filter::compile(&s.where_, ordered(&s.from)).is_some())
+    }
+
     fn selects_with_ids(&self, d: &Document) -> Vec<filter::Select> {
         filter::selects(d)
     }
@@ -696,55 +756,29 @@ impl Source for Mongo {
     fn first_load<'a>(&'a self, engine: &'a Engine, table: &'a Tracked, cond: &'a str, _deps: &'a [(Tracked, String)]) -> BoxFuture<'a, Result<Loaded>> {
         async move {
             let d = filter::from_canonical(cond)?;
-            let coll = table_coll(table);
             let p = self.read_position(engine).await?;
-            // Each subquery read in the same snapshot, then the collection with their values in the filter.
-            let mut values = vec![];
-            for s in filter::selects(&d) {
-                let docs = self.find_at(&s.from, s.where_.clone(), Some(doc! { &s.select: 1 }), p).await?;
-                let mut seen = std::collections::HashSet::new();
-                let mut vs = vec![];
-                for doc in &docs {
-                    for v in filter::selected(doc, &s.select) {
-                        if seen.insert(filter::Key::of(&v)) {
-                            vs.push(v);
-                        }
-                    }
-                }
-                values.push(vs);
-            }
-            // A long list would make a command past MongoDB's 16 MB limit: the longest one, if the filter only
-            // grows with it, is split into parts, and the documents of each part joined.
-            let grows = filter::select_grows(&d);
-            let longest = (0..values.len()).filter(|&i| grows[i]).max_by_key(|&i| bson_size(&values[i]));
-            let parts: Vec<Vec<Bson>> = match longest {
-                Some(i) if bson_size(&values[i]) > IN_BYTES => split_values(&values[i], IN_BYTES),
-                _ => vec![],
-            };
-            let docs = if parts.len() > 1 {
-                let i = longest.expect("split");
-                let mut seen = std::collections::HashSet::new();
-                let mut docs = vec![];
-                for part in parts {
-                    let f = filter::replace_selects(&d, &mut |j, field, _| {
-                        let vs = if j == i { part.clone() } else { values[j].clone() };
-                        doc! { field: { "$in": vs } }
-                    });
-                    for doc in self.find_at(&coll, f, None, p).await? {
-                        // A document whose field has values in two parts matches both.
-                        if seen.insert(doc.get("_id").map(filter::Key::of)) {
-                            docs.push(doc);
-                        }
-                    }
-                }
-                docs
-            } else {
-                let f = filter::replace_selects(&d, &mut |i, field, _| doc! { field: { "$in": values[i].clone() } });
-                self.find_at(&coll, f, None, p).await?
-            };
-            Ok((docs.iter().map(to_row).collect(), (p, LAST), None))
+            let docs = self.read_shape(table, &d, p).await?;
+            // A rule with subqueries that the index won't follow keeps the shape's rows from here (see
+            // `rows_now`); an indexed one keeps its subqueries' values instead.
+            let snapshot = (!self.indexable(&d)).then(|| p.to_string());
+            Ok((docs.iter().map(to_row).collect(), (p, LAST), snapshot))
         }
         .boxed()
+    }
+
+    fn rows_now<'a>(&'a self, engine: &'a Engine, table: &'a Tracked, cond: &'a str) -> BoxFuture<'a, Result<Option<Read>>> {
+        async move {
+            let d = filter::from_canonical(cond)?;
+            let p = self.read_position(engine).await?;
+            let docs = self.read_shape(table, &d, p).await?;
+            Ok(Some((docs.iter().map(to_row).collect(), p.to_string())))
+        }
+        .boxed()
+    }
+
+    fn seen_by(&self, snapshot: &str, change: &Change) -> bool {
+        // A read at a cluster time sees every change of that time and before (see `read_position`).
+        snapshot.parse::<u64>().is_ok_and(|p| change.pos.0 <= p)
     }
 
     fn chunks(&self) -> bool {

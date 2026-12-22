@@ -471,7 +471,7 @@ async fn serve(s: &Arc<Shapes>, q: &[(String, String)]) -> Result<Response> {
             // A rule that reads other tables keeps the rows the shape has, to send the rows their changes move.
             // A source that can't read them makes clients load the shape again instead.
             let members = match (&indexed, deps.is_empty()) {
-                (None, false) => source.rows_now(&table, &cond).await?.map(|(rows, snapshot)| Members {
+                (None, false) => source.rows_now(engine, &table, &cond).await?.map(|(rows, snapshot)| Members {
                     rows: rows.into_iter().map(|r| (key_of(&table.name, &table.pk, &r), pk_of(&table.pk, &r))).collect(),
                     snapshot,
                     sent: false,
@@ -866,7 +866,7 @@ impl ShapeLog {
     /// messages at `to`, after the changes of the shape's own table there. The rows are read now, so they may
     /// already show later changes; those changes' own messages follow, and say the same again.
     async fn moves(&self, engine: &Arc<Engine>, to: Pos, xids: &mut Vec<u32>) -> Result<Vec<(Pos, Arc<[u8]>)>> {
-        let Some((now, snapshot)) = engine.source.rows_now(&self.table, &self.where_sql).await? else {
+        let Some((now, snapshot)) = engine.source.rows_now(engine, &self.table, &self.where_sql).await? else {
             return Ok(vec![]);
         };
         xids.retain(|&x| x != 0);
