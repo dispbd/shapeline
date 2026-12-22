@@ -98,6 +98,7 @@ pub struct Shapes {
     predicates: Mutex<HashMap<(u32, String), Compiled>>,
     loads: AtomicU64,
     router: Arc<crate::route::Router>,
+    pub metrics: crate::metrics::Metrics,
     /// First loads that come in parts, by handle.
     parts: Mutex<HashMap<String, Parts>>,
 }
@@ -120,7 +121,12 @@ impl Shapes {
             predicates: Default::default(),
             loads: AtomicU64::new(0),
             parts: Default::default(),
+            metrics: Default::default(),
         })
+    }
+
+    pub fn shape_count(&self) -> usize {
+        self.logs.lock().len()
     }
 }
 
@@ -220,7 +226,25 @@ fn changed_only(mut row: Row, pk: &[String], changed: &[String], columns: &Optio
 }
 
 pub async fn handle(State(s): State<Arc<Shapes>>, Query(q): Query<Vec<(String, String)>>) -> Response {
-    match serve(&s, &q).await {
+    let get = |k: &str| q.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    let kind = match (get("offset").unwrap_or("-1"), get("live")) {
+        ("-1", _) => "first_load",
+        (_, Some("true")) => "live",
+        _ => "catch_up",
+    };
+    let started = Instant::now();
+    let waiting = (kind == "live").then(|| s.metrics.waiting());
+    let res = answer(&s, &q).await;
+    drop(waiting);
+    s.metrics.request(kind, res.status().as_u16());
+    if kind == "first_load" && res.status() == StatusCode::OK {
+        s.metrics.first_load(started.elapsed());
+    }
+    res
+}
+
+async fn answer(s: &Arc<Shapes>, q: &[(String, String)]) -> Response {
+    match serve(s, q).await {
         Ok(r) => r,
         Err(e) => {
             let status = status_of(&e);
@@ -267,11 +291,6 @@ fn status_of(e: &anyhow::Error) -> StatusCode {
 
 async fn serve(s: &Arc<Shapes>, q: &[(String, String)]) -> Result<Response> {
     let engine = &s.engine;
-    if let Some(secret) = &engine.cfg.secret {
-        if !q.iter().any(|(k, v)| k == "secret" && v == secret) {
-            return Ok(error(StatusCode::UNAUTHORIZED, "a valid secret is required"));
-        }
-    }
     let req = parse(q)?;
     // Until the stream has caught up, a first load could miss changes that are about to arrive.
     let mut ready = engine.ready.subscribe();

@@ -79,14 +79,15 @@ filter in JSON. See [docs/mongodb.md](docs/mongodb.md).
 
 | Variable | Default | |
 |---|---|---|
-| `DATABASE_URL` | (required) | The database; also used for the replication connection |
+| `DATABASE_URL` | (required) | The database; also used for the replication connection. `sslmode` and `sslrootcert` set TLS as in libpq ([deploy.md](docs/deploy.md#tls-to-postgres)) |
 | `PORT` | `3100` | |
 | `SLOT`, `PUBLICATION` | `shapeline` | Replication slot and publication names |
 | `INSTALL` | `true` | Create the publication, add tables and set `REPLICA IDENTITY FULL` as tables are asked for |
 | `KEEP_SECONDS` | `600` | How long changes are kept; a client further behind loads its shape again |
 | `MAX_CHANGES` | `100000` | Changes kept per table |
 | `LONG_POLL_MS` | `20000` | How long a live request waits for a change |
-| `SECRET` | | When set, every request must carry `secret=<value>` |
+| `SECRET` | | When set, shape requests and `/metrics` must carry it: `Authorization: Bearer <value>` or `secret=<value>` |
+| `CORS_ORIGINS` | | Origins browsers may call from (`https://app.example.com,…` or `*`); none by default |
 | `POOL_SIZE` | `16` | Database connections for first loads and evaluations |
 | `QUERY_TIMEOUT_MS` | `60000` | The longest a first load or an evaluation of a condition in the database may take |
 | `SUBQUERIES` | `index` | MongoDB only: how `$inSelect` rules are followed, `index` or `lookup` ([docs/mongodb.md](docs/mongodb.md)) |
@@ -94,6 +95,9 @@ filter in JSON. See [docs/mongodb.md](docs/mongodb.md).
 | `SSE_TIMEOUT_MS` | `60000` | How long a live SSE response (`live_sse=true`) stays open before the client reconnects |
 
 `GET /v1/health` answers `{"status":"active"}` once the service has caught up with the database, 503 before.
+`GET /metrics` gives Prometheus metrics: the stream, the slot's WAL, shapes, requests, first load times.
+[docs/deploy.md](docs/deploy.md) covers TLS for Neon, Supabase and RDS, the secret, CORS, metrics, and keeping
+the slot from filling the disk (`max_slot_wal_keep_size`).
 
 > **Run it behind your app.** Like Electric, shapeline takes the condition from the request. Your app decides
 > the condition from the signed-in user and proxies the request; set `SECRET` so only the app can call
@@ -105,6 +109,7 @@ filter in JSON. See [docs/mongodb.md](docs/mongodb.md).
 |---|---|
 | [Architecture](docs/architecture.md) | How a change travels from the database to a client, with diagrams; modules; design choices |
 | [Protocol](docs/protocol.md) | Request parameters, the `deps` extension, errors, health, trust model |
+| [Deployment](docs/deploy.md) | Docker, TLS to managed Postgres, secret and CORS, metrics, the slot and the WAL |
 | [MongoDB](docs/mongodb.md) | Filters, `$inSelect` rules, how changes are followed, index against `$lookup` |
 | [Benchmark](docs/benchmark.md) | shapeline, Electric (default, tuned, behind Varnish) and Bolide's TypeScript engine |
 | [Roadmap](docs/roadmap.md) | What comes after the proof of concept |

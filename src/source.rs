@@ -147,6 +147,11 @@ pub trait Source: Send + Sync + 'static {
         done.0
     }
 
+    /// Adds the source's own lines to `/metrics` (see `metrics::sample`), such as what it costs the database.
+    fn metrics<'a>(&'a self, _engine: &'a Engine, _out: &'a mut String) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
     /// Identifies the database, so a handle from another one (or a restored one) is never taken for ours.
     fn system_id(&self) -> String;
 }
