@@ -188,3 +188,39 @@ async fn resumes_after_restart() {
     s.until("insert while down", |s| s.titles() == titles(&["a", "b"])).await;
     assert_eq!(s.refetches, 0, "the client goes on from its offset");
 }
+
+#[tokio::test]
+async fn first_loads_come_in_parts() {
+    if mongo_url().is_none() {
+        return;
+    }
+    let db = fresh_db("sl_chunks", &["todos"]).await;
+    let todos = db.collection::<Document>("todos");
+    // Keys of mixed types: the parts follow the index's order across BSON types.
+    let mut docs: Vec<Document> = (1..=9).map(|i| doc! { "_id": i, "owner": "ann", "title": format!("n{i}") }).collect();
+    docs.extend((1..=4).map(|i| doc! { "_id": format!("s{i}"), "owner": "ann", "title": format!("s{i}") }));
+    docs.push(doc! { "_id": 100, "owner": "bob", "title": "bob" });
+    todos.insert_many(docs).await.unwrap();
+    let svc = start("sl_chunks", 3206, &[("CHUNK_ROWS", "4")]).await;
+    let mut ann = Shape::new(&svc, &[("table", "todos"), ("where", r#"{"owner": "$1"}"#), ("params[1]", "ann")]);
+    let first = ann.poll(false).await;
+    assert_eq!(first.len(), 4);
+    assert_eq!(ann.offset, "0_1");
+    // Changes while the parts load: every part is read in the first one's snapshot, and the changes follow.
+    todos.update_one(doc! { "_id": 9 }, doc! { "$set": { "title": "n9b" } }).await.unwrap();
+    todos.delete_one(doc! { "_id": "s4" }).await.unwrap();
+    todos.insert_one(doc! { "_id": "s5", "owner": "ann", "title": "s5" }).await.unwrap();
+    while !ann.up_to_date {
+        ann.poll(false).await;
+        assert!(ann.responses < 10, "the parts never end");
+    }
+    assert_eq!(ann.responses, 4, "13 rows in parts of 4");
+    let mut want: Vec<String> = (1..=8).map(|i| format!("n{i}")).collect();
+    want.extend(["n9".into(), "s1".into(), "s2".into(), "s3".into(), "s4".into()]);
+    want.sort();
+    assert_eq!(ann.titles(), want, "the rows as of the first part");
+    want.retain(|t| t != "n9" && t != "s4");
+    want.extend(["n9b".into(), "s5".into()]);
+    want.sort();
+    ann.until("changes after the parts", |s| s.titles() == want).await;
+}

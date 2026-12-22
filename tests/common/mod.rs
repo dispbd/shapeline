@@ -29,6 +29,10 @@ pub struct Shape {
     /// Rows by key, as a client keeps them.
     pub rows: std::collections::BTreeMap<String, serde_json::Map<String, Value>>,
     pub refetches: usize,
+    /// Whether the shape was up to date once: only then are requests live (a first load may take several).
+    pub up_to_date: bool,
+    /// Responses so far.
+    pub responses: usize,
 }
 
 impl Shape {
@@ -41,6 +45,8 @@ impl Shape {
             offset: "-1".into(),
             rows: Default::default(),
             refetches: 0,
+            up_to_date: false,
+            responses: 0,
         }
     }
 
@@ -51,7 +57,7 @@ impl Shape {
         if let Some(h) = &self.handle {
             q.push(("handle".into(), h.clone()));
         }
-        if live && self.offset != "-1" {
+        if live && self.up_to_date {
             q.push(("live".into(), "true".into()));
         }
         let res = self.http.get(&self.url).query(&q).send().await.unwrap();
@@ -60,12 +66,17 @@ impl Shape {
         let body: Value = res.json().await.unwrap();
         if status == 409 {
             self.refetches += 1;
+            self.up_to_date = false;
             self.handle = None;
             self.offset = "-1".into();
             self.rows.clear();
             return vec![];
         }
         assert!(status.is_success(), "{status}: {body}");
+        self.responses += 1;
+        if h.contains_key("electric-up-to-date") {
+            self.up_to_date = true;
+        }
         if let Some(v) = h.get("electric-handle") {
             self.handle = Some(v.to_str().unwrap().to_owned());
         }
@@ -98,10 +109,10 @@ impl Shape {
     /// Polls until `f` holds for the rows, for at most 10 s.
     pub async fn until(&mut self, what: &str, f: impl Fn(&Self) -> bool) {
         for _ in 0..40 {
-            if f(self) && self.offset != "-1" {
+            if f(self) && self.up_to_date {
                 return;
             }
-            let live = self.offset != "-1";
+            let live = self.up_to_date;
             let _ = tokio::time::timeout(Duration::from_secs(5), self.poll(live)).await;
         }
         panic!("{what}: rows are {:?}", self.rows);

@@ -42,6 +42,10 @@ pub struct Config {
     /// MongoDB: how rules with `$inSelect` follow the collections they read: `index` (in the service) or
     /// `lookup` (MongoDB's `$lookup` on each batch, and a reload when a row they read changes).
     pub subqueries: String,
+    /// The most rows in one response of a first load; a bigger shape comes in parts.
+    pub chunk_rows: usize,
+    /// How long a live SSE response stays open before the client reconnects.
+    pub sse_timeout: Duration,
 }
 
 /// Like Electric's: `active` once the stream has caught up and while it is up, else 503 with why.
@@ -106,7 +110,10 @@ impl Config {
             pool_size: env("POOL_SIZE", 16)?,
             query_timeout: Duration::from_millis(env("QUERY_TIMEOUT_MS", 60_000)?),
             subqueries: env("SUBQUERIES", "index".to_string())?,
+            chunk_rows: env("CHUNK_ROWS", 10_000)?,
+            sse_timeout: Duration::from_millis(env("SSE_TIMEOUT_MS", 60_000)?),
         };
+        anyhow::ensure!(cfg.chunk_rows > 0, "CHUNK_ROWS must be at least 1");
         anyhow::ensure!(
             matches!(cfg.subqueries.as_str(), "index" | "lookup"),
             "SUBQUERIES={:?} must be index or lookup",

@@ -90,6 +90,8 @@ filter in JSON. See [docs/mongodb.md](docs/mongodb.md).
 | `POOL_SIZE` | `16` | Database connections for first loads and evaluations |
 | `QUERY_TIMEOUT_MS` | `60000` | The longest a first load or an evaluation of a condition in the database may take |
 | `SUBQUERIES` | `index` | MongoDB only: how `$inSelect` rules are followed, `index` or `lookup` ([docs/mongodb.md](docs/mongodb.md)) |
+| `CHUNK_ROWS` | `10000` | The most rows in one response of a first load; a bigger shape comes in parts |
+| `SSE_TIMEOUT_MS` | `60000` | How long a live SSE response (`live_sse=true`) stays open before the client reconnects |
 
 `GET /v1/health` answers `{"status":"active"}` once the service has caught up with the database, 503 before.
 
@@ -119,7 +121,8 @@ The benchmarks say yes for fan-out and write rate. What it doesn't do yet:
 - A table's columns are read once; restart after changing a synced table's columns.
 - A composite-type column comes out as its text form in changes (`(1,x)`), though `to_jsonb` gives an object in
   first loads.
-- No SSE, no compaction. Responses carry cache headers like Electric's, so a CDN or Varnish can collapse requests.
+- No compaction, no subset snapshots (`subset__*`). Responses carry cache headers like Electric's, so a CDN or
+  Varnish can collapse requests.
 
 ## Development
 
