@@ -15,7 +15,7 @@ use serde_json::{json, Map, Value};
 use crate::engine::{Change, Engine, Op, Pos, Row, Tracked, LAST};
 use crate::pgoutput::{self, Message, Relation, TextRow};
 use crate::predicate::{self, Predicate};
-use crate::source::{Evaluated, Loaded, Matcher, Read, Source};
+use crate::source::{Chunk, Evaluated, Loaded, Matcher, Read, Source};
 use crate::sql::{ident, inline_params, literal, qualified_table};
 use crate::tls::Tls;
 use crate::Config;
@@ -360,42 +360,64 @@ impl Source for Postgres {
 
     fn first_load<'a>(&'a self, engine: &'a Engine, table: &'a Tracked, cond: &'a str, deps: &'a [(Tracked, String)]) -> BoxFuture<'a, Result<Loaded>> {
         async move {
-            let mut pos: Pos = engine.with_log(table.id, |_, head| (head.0, LAST));
-            let (rows, snapshot) = self.select(table, cond).await?;
-            // A transaction already in the log but not in the snapshot (it committed while the snapshot was
-            // taken) must still reach this client: start before it. Later ones are sent again, which is harmless.
-            // The scan can't stop at the first visible one: transactions become visible in proc array order, not
-            // commit order.
-            let start = pos;
-            for id in std::iter::once(table.id).chain(deps.iter().map(|(t, _)| t.id)) {
-                engine.with_log(id, |log, _| {
-                    let mut last = u64::MAX;
-                    for c in &log.changes {
-                        if c.pos > start {
-                            break;
-                        }
-                        if c.pos.0 == last {
-                            continue;
-                        }
-                        last = c.pos.0;
-                        if invisible(&snapshot, c.xid) {
-                            pos = pos.min((last - 1, LAST));
-                            break;
-                        }
-                    }
-                });
+            let head = engine.with_log(table.id, |_, head| (head.0, LAST));
+            let (rows, snapshot) = self.select(table, cond, None).await?;
+            let ids: Vec<u32> = std::iter::once(table.id).chain(deps.iter().map(|(t, _)| t.id)).collect();
+            Ok((rows, consistent(engine, &ids, head, &snapshot), Some(snapshot)))
+        }
+        .boxed()
+    }
+
+    fn chunks(&self) -> bool {
+        true
+    }
+
+    fn load_chunk<'a>(
+        &'a self,
+        engine: &'a Engine,
+        table: &'a Tracked,
+        cond: &'a str,
+        after: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Option<Chunk>>> {
+        async move {
+            if table.pk.is_empty() {
+                anyhow::bail!("{} has no primary key", table.name);
             }
-            Ok((rows, pos, Some(snapshot)))
+            let head = engine.with_log(table.id, |_, head| (head.0, LAST));
+            let (rows, snapshot) = self.select(table, cond, Some((after, limit))).await?;
+            let next = if rows.len() < limit {
+                None
+            } else {
+                let last = rows
+                    .last()
+                    .map(|r| table.pk.iter().map(|c| (c.clone(), r.get(c).cloned().unwrap_or(Value::Null))).collect::<Row>());
+                last.map(|k| Value::Object(k).to_string())
+            };
+            Ok(Some(Chunk {
+                rows,
+                pos: consistent(engine, &[table.id], head, &snapshot),
+                next,
+            }))
         }
         .boxed()
     }
 
     fn rows_now<'a>(&'a self, table: &'a Tracked, cond: &'a str) -> BoxFuture<'a, Result<Option<Read>>> {
         async move {
-            let (rows, snapshot) = self.select(table, cond).await?;
+            let (rows, snapshot) = self.select(table, cond, None).await?;
             Ok(Some((rows, snapshot)))
         }
         .boxed()
+    }
+
+    fn resume_lsn(&self, done: Pos) -> u64 {
+        // Transactions are at their commit's LSN, so none is at the next byte: nothing comes twice.
+        if done.1 == LAST {
+            done.0 + 1
+        } else {
+            done.0
+        }
     }
 
     fn seen_by(&self, snapshot: &str, change: &Change) -> bool {
@@ -455,8 +477,10 @@ impl Source for Postgres {
 }
 
 impl Postgres {
-    /// The rows of `table` that match `cond`, read in one read-only snapshot, and that snapshot.
-    async fn select(&self, table: &Tracked, cond: &str) -> Result<(Vec<Row>, String)> {
+    /// The rows of `table` that match `cond`, read in one read-only snapshot, and that snapshot. With `part`, only
+    /// the first rows in primary key order after the key it gives (a JSON object of the key's columns), up to a
+    /// number of them.
+    async fn select(&self, table: &Tracked, cond: &str, part: Option<(Option<&str>, usize)>) -> Result<(Vec<Row>, String)> {
         let mut db = self.pool.get().await?;
         let tx = db
             .build_transaction()
@@ -467,9 +491,36 @@ impl Postgres {
         tx.batch_execute(&session_settings(search_path(&table.schema).as_deref(), self.cfg.query_timeout))
             .await?;
         let snapshot: String = tx.query_one("select pg_current_snapshot()::text", &[]).await?.get(0);
-        let wh = if cond.is_empty() { String::new() } else { format!(" where {cond}") };
+        let mut wh: Vec<String> = vec![];
+        if !cond.is_empty() {
+            wh.push(format!("({cond})"));
+        }
+        let mut tail = String::new();
+        let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![];
+        let key: Vec<String> = table.pk.iter().map(|c| format!("{ROW}.{}", ident(c))).collect();
+        if let Some((after, limit)) = &part {
+            if let Some(after) = after {
+                // The key's values typed as the table's columns, so they compare the way the index orders them.
+                let cols: Vec<String> = table.pk.iter().map(|c| format!("k.{}", ident(c))).collect();
+                wh.push(format!(
+                    "({}) > (select {} from jsonb_populate_record(null::{}, $1::text::jsonb) k)",
+                    key.join(", "),
+                    cols.join(", "),
+                    table.name
+                ));
+                params.push(after);
+            }
+            tail = format!(" order by {} limit {limit}", key.join(", "));
+        }
+        let wh = if wh.is_empty() {
+            String::new()
+        } else {
+            format!(" where {}", wh.join(" and "))
+        };
         // The row's alias can't be a column's name: a column `t` would otherwise stand for the row.
-        let rows = tx.query(&format!("select to_jsonb({ROW})::text from {} {ROW}{wh}", table.name), &[]).await?;
+        let rows = tx
+            .query(&format!("select to_jsonb({ROW})::text from {} {ROW}{wh}{tail}", table.name), &params)
+            .await?;
         tx.commit().await?;
         let rows = rows
             .iter()
@@ -477,6 +528,34 @@ impl Postgres {
             .collect::<Result<Vec<Row>>>()?;
         Ok((rows, snapshot))
     }
+}
+
+/// The position of the change log that rows read in `snapshot` are consistent with, given the head before the
+/// read. A transaction already in the log of one of the tables `ids` but not in the snapshot (it committed while
+/// the snapshot was taken) must still reach the client: start before it. Later ones are sent again, which is
+/// harmless. The scan can't stop at the first visible one: transactions become visible in proc array order, not
+/// commit order.
+fn consistent(engine: &Engine, ids: &[u32], head: Pos, snapshot: &str) -> Pos {
+    let mut pos = head;
+    for &id in ids {
+        engine.with_log(id, |log, _| {
+            let mut last = u64::MAX;
+            for c in &log.changes {
+                if c.pos > head {
+                    break;
+                }
+                if c.pos.0 == last {
+                    continue;
+                }
+                last = c.pos.0;
+                if invisible(snapshot, c.xid) {
+                    pos = pos.min((last - 1, LAST));
+                    break;
+                }
+            }
+        });
+    }
+    pos
 }
 
 /// `set local` for a query that runs a shape's condition: its time limit, and the search path when needed.

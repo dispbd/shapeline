@@ -66,7 +66,7 @@ Three ideas carry the design:
 | [`postgres.rs`](../src/postgres.rs), [`pgoutput.rs`](../src/pgoutput.rs), [`sql.rs`](../src/sql.rs), [`tls.rs`](../src/tls.rs) | Postgres source: logical replication through one slot, a `pgoutput` decoder, first loads in a repeatable-read snapshot, values converted the way `to_jsonb` does; TLS for both connections by `sslmode`, as libpq reads it. |
 | [`predicate.rs`](../src/predicate.rs) | Compiles the safe part of a SQL `where` (`and`, `or`, `not`, comparisons, `in`, `is null`) to a Rust matcher. |
 | [`mongo/mod.rs`](../src/mongo/mod.rs), [`mongo/filter.rs`](../src/mongo/filter.rs), [`mongo/index.rs`](../src/mongo/index.rs) | MongoDB source: one change stream with resume tokens, snapshot first loads at a cluster time, an MQL matcher, and `$inSelect` rules kept in a Rust index. |
-| [`shape.rs`](../src/shape.rs) | The protocol and the shape logs: request parsing, first loads, live long polls, cache headers, moving rows in and out when a dependency changes. |
+| [`shape.rs`](../src/shape.rs) | The protocol and the shape logs: request parsing, first loads (in parts), live long polls and SSE, cache headers, moving rows in and out when a dependency changes. |
 | [`route.rs`](../src/route.rs) | The router: wakes a shape only for the changes whose value it wants, so thousands of per-user shapes on one busy table don't each look at every change. |
 | [`bench/`](../bench) | A load generator for anything that speaks the shape protocol, used for the [benchmarks](benchmark.md). |
 
@@ -136,6 +136,11 @@ sequenceDiagram
 At start, the service also waits until the replication stream has re-read the WAL up to the current position
 (it writes a logical message and waits for it), so a load is never served while old changes are still arriving.
 MongoDB does the same with `readConcern: snapshot` at the log's head cluster time.
+
+A shape bigger than `CHUNK_ROWS` loads in parts, one response each, in primary key order. Postgres reads each part
+in a new snapshot and gives the client the earliest part's offset, so the changes made during the load still
+reach it (some twice); MongoDB reads every part at the first one's cluster time. See
+[protocol.md](protocol.md#first-loads-in-parts).
 
 ## Rules that read other tables
 

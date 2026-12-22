@@ -57,6 +57,14 @@ pub type Loaded = (Vec<Row>, Pos, Option<String>);
 /// The rows of a shape read now, and the snapshot they were read in.
 pub type Read = (Vec<Row>, String);
 
+/// A part of a first load: rows in primary key order, and the position of the change log they are consistent with.
+pub struct Chunk {
+    pub rows: Vec<Row>,
+    pub pos: Pos,
+    /// Where the next part starts, as the source reads it back (`load_chunk`'s `after`); `None` for the last part.
+    pub next: Option<String>,
+}
+
 pub trait Source: Send + Sync + 'static {
     /// Checks the database at start; fails with a message that says what to fix.
     fn prepare(&self) -> BoxFuture<'_, Result<()>>;
@@ -89,6 +97,26 @@ pub trait Source: Send + Sync + 'static {
     /// read in where the source has one (see `seen_by`).
     fn first_load<'a>(&'a self, engine: &'a Engine, table: &'a Tracked, cond: &'a str, deps: &'a [(Tracked, String)]) -> BoxFuture<'a, Result<Loaded>>;
 
+    /// Whether `load_chunk` can split the first loads of shapes that read no other table.
+    fn chunks(&self) -> bool {
+        false
+    }
+
+    /// Up to `limit` rows of a first load, after the part that `after` ends (from the start when `None`).
+    /// Parts may be read in different snapshots, each consistent with its `pos`: a client that follows the shape
+    /// from the smallest of them gets every change after its rows, some of them twice, which is harmless.
+    /// `Ok(None)` when the load can't go on from `after` (a snapshot no longer kept): the client loads again.
+    fn load_chunk<'a>(
+        &'a self,
+        _engine: &'a Engine,
+        _table: &'a Tracked,
+        _cond: &'a str,
+        _after: Option<&'a str>,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Option<Chunk>>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// The rows of `table` that match `cond` now, and the snapshot they were read in (see `seen_by`); `None`
     /// where the source can't say. Rules that read other tables use it to send the rows a change of those
     /// tables moved in or out of the shape, instead of making clients load it again.
@@ -110,6 +138,13 @@ pub trait Source: Send + Sync + 'static {
     /// the change concerns every shape of the table (a truncate).
     fn route_keys(&self, _change: &Change, _field: &str) -> Option<Vec<u64>> {
         None
+    }
+
+    /// Where a client that has every message up to `done` resumes, as the transaction part of an offset: it asks
+    /// again from `<it>_0` (an SSE client takes its offset from Electric's `global_last_seen_lsn`). By default
+    /// `done`'s own, so the rest of that transaction may come twice.
+    fn resume_lsn(&self, done: Pos) -> u64 {
+        done.0
     }
 
     /// Adds the source's own lines to `/metrics` (see `metrics::sample`), such as what it costs the database.
