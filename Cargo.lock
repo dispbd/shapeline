@@ -2063,6 +2063,7 @@ dependencies = [
  "mongodb",
  "parking_lot",
  "reqwest",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-postgres",
