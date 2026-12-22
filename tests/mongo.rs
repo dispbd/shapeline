@@ -224,3 +224,70 @@ async fn first_loads_come_in_parts() {
     want.sort();
     ann.until("changes after the parts", |s| s.titles() == want).await;
 }
+
+#[tokio::test]
+async fn subqueries_with_many_values() {
+    if mongo_url().is_none() {
+        return;
+    }
+    let db = fresh_db("sl_many", &["todos", "members"]).await;
+    let (todos, members) = (db.collection::<Document>("todos"), db.collection::<Document>("members"));
+    // Ann is in 260,000 lists: their names alone are past MongoDB's 48 MB limit for one message.
+    let lists: Vec<String> = (0..260_000).map(|i| format!("list-{i:07}-{}", "x".repeat(190))).collect();
+    for part in lists.chunks(20_000) {
+        members.insert_many(part.iter().map(|l| doc! { "user": "ann", "list": l })).await.unwrap();
+    }
+    todos
+        .insert_many([
+            doc! { "_id": 1, "list": &lists[0], "title": "first" },
+            doc! { "_id": 2, "list": &lists[259_999], "title": "last" },
+            doc! { "_id": 3, "list": "elsewhere", "title": "other" },
+        ])
+        .await
+        .unwrap();
+    let svc = start("sl_many", 3208, &[]).await;
+    let rule = r#"{"list": {"$inSelect": {"from": "members", "select": "list", "where": {"user": "$1"}}}}"#;
+    let mut ann = Shape::new(&svc, &[("table", "todos"), ("where", rule), ("params[1]", "ann")]);
+    // One first load, however long a debug build takes over 50 MB of values.
+    tokio::time::timeout(Duration::from_secs(180), ann.poll(false)).await.expect("the first load");
+    assert_eq!(ann.titles(), titles(&["first", "last"]));
+}
+
+#[tokio::test]
+async fn clients_behind_memory_read_from_disk() {
+    if mongo_url().is_none() {
+        return;
+    }
+    let db = fresh_db("sl_disk", &["todos"]).await;
+    let todos = db.collection::<Document>("todos");
+    let dir = std::env::temp_dir().join("sl_mongo_disk");
+    let _ = std::fs::remove_dir_all(&dir);
+    let dir = dir.to_string_lossy().into_owned();
+    let env = [("DATA_DIR", dir.as_str()), ("MAX_CHANGES", "3")];
+    let svc = start("sl_disk", 3209, &env).await;
+    let mut s = Shape::new(&svc, &[("table", "todos"), ("where", r#"{"owner": "ann"}"#)]);
+    s.until("first load", |s| s.rows.is_empty()).await;
+    for i in 0..30 {
+        let owner = if i % 3 == 0 { "ann" } else { "bob" };
+        todos.insert_one(doc! { "_id": i, "owner": owner, "title": format!("t{i}") }).await.unwrap();
+    }
+    // A write of many documents at one cluster time, then an update of a few fields.
+    todos
+        .insert_many((100..110).map(|i| doc! { "_id": i, "owner": "ann", "title": "batch" }))
+        .await
+        .unwrap();
+    todos.update_one(doc! { "_id": 0 }, doc! { "$set": { "title": "t0b" } }).await.unwrap();
+    // Memory keeps three changes; the rest are read from disk.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    s.until("catch up from disk", |s| s.rows.len() == 20 && s.titles().contains(&"t0b".to_string()))
+        .await;
+    assert_eq!(s.refetches, 0, "the client goes on from its offset");
+
+    // And after a restart, with changes made while the service was down.
+    drop(svc);
+    todos.delete_one(doc! { "_id": 3 }).await.unwrap();
+    let svc = start("sl_disk", 3209, &env).await;
+    s.url = format!("{}/v1/shape", svc.url);
+    s.until("after the restart", |s| s.rows.len() == 19).await;
+    assert_eq!(s.refetches, 0);
+}

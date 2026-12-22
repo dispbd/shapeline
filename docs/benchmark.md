@@ -91,6 +91,23 @@ Before tuning, with on-disk storage and default limits:
 | electric | 5000 | (didn't finish: clients hadn't loaded their shapes after 120 s) | | | | | | |
 | electric | 5000 | (didn't finish: clients hadn't loaded their shapes after 120 s) | | | | | | |
 
+## shapeline with its change log on disk (`DATA_DIR`)
+
+A later run (shapeline 77b31c1, the same 4-vCPU VM, Postgres 16 from apt rather than Docker, 5 s per
+scenario), with and without `DATA_DIR`. The log on disk writes every change before it reaches memory and syncs
+once a second; at 3000 inserts/s the VM is saturated in both cases, as above.
+
+| Service | Clients | First loads | Commit → all clients of a shape, idle (p50 / p95) | Inserts/s | Commit → all clients under load (p50 / p95) | RSS after loads | RSS peak | Refetches / errors |
+|---|---|---|---|---|---|---|---|---|
+| memory only | 1000 | 0.5 s | 3.5 / 4.2 ms | 1000 | 6.8 / 14.5 ms | 47 MB | 54 MB | 0 / 0 |
+| `DATA_DIR` | 1000 | 0.6 s | 3.5 / 4.9 ms | 1000 | 9.8 / 18.4 ms | 46 MB | 54 MB | 0 / 0 |
+| memory only | 1000 | 0.5 s | 3.5 / 4.6 ms | 2995 | 260 / 329 ms | 46 MB | 56 MB | 0 / 0 |
+| `DATA_DIR` | 1000 | 0.6 s | 3.7 / 4.7 ms | 2994 | 212 / 264 ms | 47 MB | 60 MB | 0 / 0 |
+
+The disk costs a few milliseconds at 1000 inserts/s and nothing visible at saturation. What it buys isn't in
+the table: the slot is acknowledged within a second instead of `KEEP_SECONDS` behind, so memory can keep a short
+window (`KEEP_SECONDS`, `MAX_CHANGES`) while clients days behind still carry on from their offset.
+
 ## Reading the numbers
 
 - **Fan-out.** shapeline evaluates each change once per shape and wakes only the clients of the shapes that

@@ -7,7 +7,7 @@
 //! rule like "todos of the lists I'm a member of" stays right. (A MongoDB source finds these in the condition
 //! itself and follows them with its own index: see `mongo`.)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -459,7 +459,7 @@ async fn serve(s: &Arc<Shapes>, q: &[(String, String)]) -> Result<Response> {
     let live = req.live && !now;
     let oids: Vec<u32> = std::iter::once(table.id).chain(deps.iter().map(|(t, _)| t.id)).collect();
     // Older than what is kept (or from before a lost slot): start over.
-    if oids.iter().any(|&o| engine.with_log(o, |log, _| log.floor > offset)) {
+    if oids.iter().any(|&o| engine.floor(o) > offset) {
         return Ok(refetch());
     }
     let existing = s.logs.lock().get(&base).cloned();
@@ -486,7 +486,8 @@ async fn serve(s: &Arc<Shapes>, q: &[(String, String)]) -> Result<Response> {
     // request per batch of changes that concern it.
     let mut changed = log.changed.subscribe();
     let deadline = tokio::time::Instant::now() + engine.cfg.long_poll;
-    log.catch_up(s, offset).await?;
+    // A client behind what the log keeps in memory reads from the change log on disk, a page at a time.
+    let cold = !log.catch_up(s, offset).await?;
     if live && req.sse {
         // A client that must load the shape again is told now; one that must later is told when it reconnects.
         if log.data.read().page(offset, 0, b"").is_none() {
@@ -495,19 +496,24 @@ async fn serve(s: &Arc<Shapes>, q: &[(String, String)]) -> Result<Response> {
         return Ok(stream_live(s, log, &handle, offset, changed, req.cursor));
     }
     loop {
-        let page = log.data.read().page(offset, PAGE, b",");
-        let (mut body, next, caught_up) = match page {
-            None => return Ok(refetch()),
-            Some((body, _, _)) if body.is_empty() && live && tokio::time::Instant::now() < deadline => {
-                let _ = tokio::time::timeout_at(deadline, changed.changed()).await;
-                continue;
-            }
-            Some(p) => p,
+        let read = if cold {
+            log.cold_page(s, offset, b",").await?
+        } else {
+            log.data.read().page(offset, PAGE, b",")
         };
-        body.insert(0, b'[');
+        let Some((page, next, caught_up)) = read else {
+            return Ok(refetch());
+        };
+        if page.is_empty() && caught_up && live && tokio::time::Instant::now() < deadline {
+            let _ = tokio::time::timeout_at(deadline, changed.changed()).await;
+            continue;
+        }
+        let mut body = Vec::with_capacity(page.len() + 48);
+        body.push(b'[');
+        body.extend_from_slice(&page);
         let mut headers = vec![("electric-offset", offset_of(next))];
         if caught_up {
-            if body.len() > 1 {
+            if !page.is_empty() {
                 body.push(b',');
             }
             body.extend_from_slice(br#"{"headers":{"control":"up-to-date"}}"#);
@@ -565,7 +571,7 @@ fn start_log(
         data: RwLock::new(ShapeData {
             start,
             done: start,
-            entries: vec![],
+            entries: VecDeque::new(),
             refetch: None,
             used: Instant::now(),
         }),
@@ -610,7 +616,7 @@ struct ShapeData {
     start: Pos,
     done: Pos,
     /// Serialized messages, by the position of their change.
-    entries: Vec<(Pos, Arc<[u8]>)>,
+    entries: VecDeque<(Pos, Arc<[u8]>)>,
     /// The last change that may change which rows the shape has (a truncate, a matching row of a dep):
     /// clients before it load the shape again.
     refetch: Option<Pos>,
@@ -618,45 +624,76 @@ struct ShapeData {
 }
 
 impl ShapeData {
-    /// The messages after `offset`, up to `max` of them (more when the last position has more): their JSON joined
-    /// by `sep`, the offset after them, and whether they reach the end of the log. `None` when the client must
-    /// load the shape again.
+    /// The messages after `offset`, at most about `max` of them, joined by `sep`; the offset after them; and
+    /// whether they reach the head. `None` when the client must load the shape again.
     fn page(&self, offset: Pos, max: usize, sep: &[u8]) -> Option<(Vec<u8>, Pos, bool)> {
         if self.refetch.is_some_and(|r| r > offset) {
             return None;
         }
-        let from = self.entries.partition_point(|(p, _)| *p <= offset);
-        // A page never ends inside a position: an offset there would skip the rest of it.
-        let mut end = self.entries.len().min(from + max);
-        while end < self.entries.len() && end > from && self.entries[end].0 == self.entries[end - 1].0 {
-            end += 1;
-        }
-        let page = &self.entries[from..end];
-        let caught_up = end == self.entries.len();
+        let (body, last, all) = page_of(&self.entries, offset, max, sep);
         // Caught up: the client is at the head, so a quiet table never falls behind what is kept.
-        let next = if caught_up {
-            self.done.max(offset)
-        } else {
-            page.last().map_or(offset, |(p, _)| *p)
-        };
-        let mut body = Vec::with_capacity(page.iter().map(|(_, b)| b.len() + 1).sum::<usize>() + 48);
-        for (i, (_, m)) in page.iter().enumerate() {
-            if i > 0 {
-                body.extend_from_slice(sep);
-            }
-            body.extend_from_slice(m);
-        }
-        Some((body, next, caught_up))
+        let next = if all { self.done.max(offset) } else { last.unwrap_or(offset) };
+        Some((body, next, all))
     }
 }
 
+/// The messages of `entries` after `offset`, at most about `max`, joined by `sep`; the position of the last one;
+/// and whether that was all of them. A page never ends inside a position: an offset there would skip the rest.
+fn page_of(entries: &VecDeque<(Pos, Arc<[u8]>)>, offset: Pos, max: usize, sep: &[u8]) -> (Vec<u8>, Option<Pos>, bool) {
+    let from = entries.partition_point(|(p, _)| *p <= offset);
+    let mut end = entries.len().min(from + max);
+    while end < entries.len() && end > from && entries[end].0 == entries[end - 1].0 {
+        end += 1;
+    }
+    let page = entries.range(from..end);
+    let mut body = Vec::with_capacity(page.clone().map(|(_, b)| b.len() + sep.len()).sum());
+    for (i, (_, m)) in page.enumerate() {
+        if i > 0 {
+            body.extend_from_slice(sep);
+        }
+        body.extend_from_slice(m);
+    }
+    (body, (end > from).then(|| entries[end - 1].0), end == entries.len())
+}
+
 impl ShapeLog {
-    /// Evaluates the changes the log doesn't have yet: those after `done`, and those after `offset` when an
-    /// older client asks.
-    /// Brings the log up to date for a client at `offset`, including changes from before what it has.
-    async fn catch_up(&self, s: &Arc<Shapes>, offset: Pos) -> Result<()> {
+    /// Brings the log up to date for a client at `offset`, including changes from before what it has when they
+    /// are still in memory. Says whether the log now covers the client; if not, it reads from disk (`cold_page`).
+    async fn catch_up(&self, s: &Arc<Shapes>, offset: Pos) -> Result<bool> {
         self.data.write().used = Instant::now();
-        self.advance(s, Some(offset)).await.map(|_| ())
+        let engine = &s.engine;
+        let in_memory = self.oids().all(|o| engine.with_log(o, |log, _| log.floor <= offset));
+        self.advance(s, in_memory.then_some(offset)).await?;
+        Ok(self.data.read().start <= offset)
+    }
+
+    /// The shape's table and the tables its rule reads.
+    fn oids(&self) -> impl Iterator<Item = u32> + '_ {
+        std::iter::once(self.table.id).chain(self.deps.iter().map(|(t, _)| t.id))
+    }
+
+    /// A page for a client from before what the log keeps in memory: the changes after `offset` up to the end of
+    /// a segment on disk (or the log's start), evaluated for this request only. Such a page never changes, so a
+    /// caching proxy keeps it; the client comes back for the next one until it reaches the log.
+    async fn cold_page(&self, s: &Arc<Shapes>, offset: Pos, sep: &[u8]) -> Result<Option<(Vec<u8>, Pos, bool)>> {
+        let (start, refetch) = {
+            let d = self.data.read();
+            (d.start, d.refetch)
+        };
+        if refetch.is_some_and(|r| r > offset) {
+            return Ok(None);
+        }
+        let to = s.engine.chunk_end(offset).map_or(start, |e| e.min(start));
+        if to <= offset {
+            return Ok(None);
+        }
+        tracing::debug!(table = %self.table.name, ?offset, ?to, "a client behind memory: reading old changes");
+        let (entries, refetch) = self.evaluate(s, offset, to, None, false).await?;
+        if refetch.is_some() {
+            return Ok(None);
+        }
+        let (body, last, all) = page_of(&entries.into(), offset, PAGE, sep);
+        Ok(Some((body, if all { to } else { last.unwrap_or(to) }, false)))
     }
 
     /// Identifies the log in the router.
@@ -676,8 +713,8 @@ impl ShapeLog {
             // What the table's log no longer has goes here too.
             let floor = engine.with_log(self.table.id, |log, _| log.floor);
             if d.start < floor {
-                let keep = d.entries.partition_point(|(p, _)| *p <= floor);
-                d.entries.drain(..keep);
+                let gone = d.entries.partition_point(|(p, _)| *p <= floor);
+                d.entries.drain(..gone);
                 d.start = floor;
                 d.done = d.done.max(floor);
             }
@@ -695,7 +732,9 @@ impl ShapeLog {
         if offset < start {
             let (entries, refetch) = self.evaluate(s, offset, start, None, false).await?;
             let mut d = self.data.write();
-            d.entries.splice(0..0, entries);
+            for e in entries.into_iter().rev() {
+                d.entries.push_front(e);
+            }
             d.start = offset;
             d.refetch = d.refetch.max(refetch);
         }
@@ -746,14 +785,18 @@ impl ShapeLog {
             entries.sort_by_key(|(p, _)| *p);
             return Ok((entries, out.refetch));
         }
-        let range = |id| engine.with_log(id, |log, _| between(&log.changes, from, to));
+        let range = |id| engine.changes(id, from, to);
         let mut refetch = None;
         let moves = ahead && self.members.lock().is_some();
         // The transactions whose changes to other tables may have moved rows in or out of the shape.
         let mut moved: Vec<u32> = vec![];
         // A row that a subquery of the rule reads changed in a way that matters: the shape's rows may differ now.
         for (dep, where_sql) in &self.deps {
-            let changes = range(dep.id);
+            // Changes no longer kept make clients load the shape again.
+            let Some(changes) = range(dep.id)? else {
+                refetch = refetch.max(Some(to));
+                continue;
+            };
             for chunk in changes.chunks(PAGE) {
                 for e in evaluate(s, dep, where_sql, chunk, to).await?.iter() {
                     let c = &chunk[e.i];
@@ -773,7 +816,9 @@ impl ShapeLog {
                 }
             }
         }
-        let changes = range(self.table.id);
+        let Some(changes) = range(self.table.id)? else {
+            return Ok((vec![], Some(to)));
+        };
         let mut entries = vec![];
         for chunk in changes.chunks(PAGE) {
             if let Some(t) = chunk.iter().rev().find(|c| c.op == Op::Truncate) {
@@ -880,12 +925,6 @@ impl ShapeLog {
     }
 }
 
-fn between(changes: &[Arc<Change>], from: Pos, to: Pos) -> Vec<Arc<Change>> {
-    let a = changes.partition_point(|c| c.pos <= from);
-    let b = changes.partition_point(|c| c.pos <= to);
-    changes[a..b.max(a)].to_vec()
-}
-
 fn reply_bytes(handle: &str, body: Vec<u8>, headers: &[(&'static str, String)], cache: &'static str) -> Response {
     let mut h = HeaderMap::new();
     h.insert("content-type", HeaderValue::from_static("application/json"));
@@ -910,10 +949,20 @@ fn stream_live(s: &Arc<Shapes>, log: Arc<ShapeLog>, handle: &str, mut offset: Po
     let end = tokio::time::Instant::now() + s.engine.cfg.sse_timeout;
     let source = s.engine.source.clone();
     let started = offset;
+    let s = s.clone();
     tokio::spawn(async move {
         let mut first = true;
         loop {
-            let page = log.data.read().page(offset, PAGE, b"\n\ndata: ");
+            // A client behind what the log keeps in memory gets the old changes from disk first.
+            let behind = log.data.read().start > offset;
+            let page = if behind {
+                log.cold_page(&s, offset, b"\n\ndata: ").await.unwrap_or_else(|e| {
+                    tracing::warn!("can't read old changes for a live client: {e:#}");
+                    None
+                })
+            } else {
+                log.data.read().page(offset, PAGE, b"\n\ndata: ")
+            };
             // The client must load the shape again: it is told when it reconnects.
             let Some((body, next, caught_up)) = page else { break };
             let mut out = vec![];

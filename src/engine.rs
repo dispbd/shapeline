@@ -1,12 +1,13 @@
-//! The change log: keeps recent changes per table in memory, for the shape handler to filter. A `Source`
-//! (Postgres's WAL, MongoDB's change stream) fills it.
+//! The change log: keeps recent changes per table in memory, for the shape handler to filter, and every change
+//! of a tracked table on disk when `DATA_DIR` is set (see `disk`). A `Source` (Postgres's WAL, MongoDB's change
+//! stream) fills it.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use futures::future::{BoxFuture, FutureExt, Shared};
 use mongodb::bson::Document;
 use parking_lot::{Mutex, RwLock};
@@ -14,6 +15,7 @@ use serde_json::{Map, Value};
 use tokio::sync::watch;
 use tracing::{info, warn};
 
+use crate::disk::Disk;
 use crate::source::Source;
 use crate::Config;
 
@@ -80,11 +82,25 @@ impl Change {
 }
 
 pub struct TableLog {
-    pub changes: Vec<Arc<Change>>,
+    /// The recent changes, oldest first.
+    pub changes: VecDeque<Arc<Change>>,
     /// Every change after this is in `changes`.
     pub floor: Pos,
     /// Bumped on every commit that adds changes; live requests wait on it.
     pub version: watch::Sender<u64>,
+    /// The table's id in the change log on disk.
+    tid: u32,
+    /// Changes before this were never recorded, since the table wasn't tracked yet.
+    since: Pos,
+}
+
+impl TableLog {
+    /// The changes in memory in (from, to].
+    pub fn between(&self, from: Pos, to: Pos) -> Vec<Arc<Change>> {
+        let a = self.changes.partition_point(|c| c.pos <= from);
+        let b = self.changes.partition_point(|c| c.pos <= to).max(a);
+        self.changes.range(a..b).cloned().collect()
+    }
 }
 
 #[derive(Default)]
@@ -140,18 +156,48 @@ pub struct Engine {
     /// True once the stream has read the changes up to where they were at start.
     pub ready: watch::Sender<bool>,
     failing: AtomicBool,
+    /// The change log on disk, when DATA_DIR is set.
+    disk: Option<Disk>,
+    /// Tables of the log on disk are being tracked again at start: their changes since then are on disk.
+    restoring: AtomicBool,
+    /// The position last acknowledged to the database.
+    acked: AtomicU64,
 }
 
 impl Engine {
-    pub fn new(cfg: Config, source: Arc<dyn Source>) -> Arc<Self> {
-        Arc::new(Engine {
+    pub fn new(cfg: Config, source: Arc<dyn Source>) -> Result<Arc<Self>> {
+        let disk = match &cfg.data_dir {
+            Some(dir) => Some(Disk::open(dir, &owner(&cfg), cfg.disk_keep, cfg.disk_max_bytes)?),
+            None => None,
+        };
+        let state = State {
+            head: disk.as_ref().map_or((0, 0), |d| d.head()),
+            ..Default::default()
+        };
+        Ok(Arc::new(Engine {
             cfg,
             source,
-            state: Default::default(),
+            state: RwLock::new(state),
             tracking: Default::default(),
             ready: watch::channel(false).0,
             failing: AtomicBool::new(false),
-        })
+            disk,
+            restoring: AtomicBool::new(false),
+            acked: AtomicU64::new(0),
+        }))
+    }
+
+    /// Tracks again the tables of the change log on disk, before the stream starts, so that none of their
+    /// changes is missed and clients from before a restart carry on.
+    pub async fn restore(self: &Arc<Self>) {
+        let Some(disk) = &self.disk else { return };
+        self.restoring.store(true, Ordering::Relaxed);
+        for t in disk.tables() {
+            if let Err(e) = self.track(&t.name).await {
+                warn!("can't track {} again ({e:#}); its clients will load their shapes again", t.name);
+            }
+        }
+        self.restoring.store(false, Ordering::Relaxed);
     }
 
     /// The table named `name` (as the source spells it), set up the first time it is asked for.
@@ -167,11 +213,20 @@ impl Engine {
                     let t = this.source.install(&key).await.map_err(Arc::new)?;
                     let mut st = this.state.write();
                     let head = st.head;
-                    st.logs.entry(t.id).or_insert_with(|| TableLog {
-                        changes: vec![],
-                        floor: head,
-                        version: watch::channel(0).0,
-                    });
+                    if let std::collections::hash_map::Entry::Vacant(e) = st.logs.entry(t.id) {
+                        // Recorded on disk under the lock, so no commit falls between `since` and the log.
+                        let (tid, since) = match &this.disk {
+                            Some(d) => d.table(&key, head, this.restoring.load(Ordering::Relaxed)).map_err(Arc::new)?,
+                            None => (0, head),
+                        };
+                        e.insert(TableLog {
+                            changes: VecDeque::new(),
+                            floor: head,
+                            version: watch::channel(0).0,
+                            tid,
+                            since,
+                        });
+                    }
                     Ok(t)
                 }
                 .boxed()
@@ -203,6 +258,47 @@ impl Engine {
         self.state.read().head
     }
 
+    /// The oldest position a client of the table `id` may resume from: every change after it is kept, in memory
+    /// or on disk.
+    pub fn floor(&self, id: u32) -> Pos {
+        let st = self.state.read();
+        let log = st.logs.get(&id).expect("tracked tables have a log");
+        match &self.disk {
+            Some(d) => log.floor.min(d.floor().max(log.since)),
+            None => log.floor,
+        }
+    }
+
+    /// The changes of the table `id` in (from, to], from memory or from disk; `None` when some of them are no
+    /// longer kept.
+    pub fn changes(&self, id: u32, from: Pos, to: Pos) -> Result<Option<Vec<Arc<Change>>>> {
+        let (floor, tid, since, recent) = {
+            let st = self.state.read();
+            let log = st.logs.get(&id).expect("tracked tables have a log");
+            if log.floor <= from {
+                return Ok(Some(log.between(from, to)));
+            }
+            (log.floor, log.tid, log.since, log.between(log.floor, to))
+        };
+        let Some(disk) = &self.disk else { return Ok(None) };
+        let kept = |d: &Disk| d.floor().max(since) <= from;
+        if !kept(disk) {
+            return Ok(None);
+        }
+        let mut out = if from < to.min(floor) { disk.read(tid, from, to.min(floor))? } else { vec![] };
+        // The oldest segments may have gone while they were read.
+        if !kept(disk) {
+            return Ok(None);
+        }
+        out.extend(recent);
+        Ok(Some(out))
+    }
+
+    /// How far one read of old changes goes from `after`: to the end of the segment on disk that holds them.
+    pub fn chunk_end(&self, after: Pos) -> Option<Pos> {
+        self.disk.as_ref()?.chunk_end(after)
+    }
+
     /// The furthest position the database has said it reached, or the head when that is further.
     pub fn seen(&self) -> u64 {
         let st = self.state.read();
@@ -215,7 +311,7 @@ impl Engine {
             head: st.head.0,
             tables: st.logs.len(),
             changes: st.logs.values().map(|l| l.changes.len()).sum(),
-            oldest: st.logs.values().filter_map(|l| l.changes.first()).map(|c| c.at.elapsed()).max(),
+            oldest: st.logs.values().filter_map(|l| l.changes.front()).map(|c| c.at.elapsed()).max(),
         }
     }
 
@@ -250,11 +346,28 @@ impl Engine {
             for log in st.logs.values_mut() {
                 log.changes.clear();
                 log.floor = (head, LAST);
+                log.since = (head, LAST);
             }
-        } else if st.head.0 == 0 {
+            if let Some(d) = &self.disk {
+                if let Err(e) = d.reset((head, LAST)) {
+                    warn!("can't clear DATA_DIR: {e:#}");
+                }
+            }
+        } else if (head, LAST) > st.head {
+            // Later than the change log on disk: no change of a tracked table came in between, since the
+            // database is told only about what is written (see `prune`).
+            let fresh = st.head.0 == 0;
             st.head = (head, LAST);
-            for log in st.logs.values_mut() {
-                log.floor = (head, LAST);
+            if fresh {
+                for log in st.logs.values_mut() {
+                    log.floor = (head, LAST);
+                    log.since = (head, LAST);
+                }
+            }
+            if let Some(d) = &self.disk {
+                if let Err(e) = d.start((head, LAST)) {
+                    warn!("can't write DATA_DIR: {e:#}");
+                }
             }
         }
     }
@@ -290,23 +403,33 @@ impl Engine {
     /// Adds a committed transaction's changes (by table id) to the logs of the tracked tables, and wakes their
     /// waiters. `pos` is the transaction's position; one already in the log (sent again after a reconnect) is
     /// ignored. With `complete` false, more changes at `pos` may follow. Says whether it was added.
-    pub fn commit(&self, pos: u64, changes: Vec<(u32, Change)>, complete: bool) -> bool {
-        let mut st = self.state.write();
-        if pos > st.seen {
-            st.seen = pos;
-        }
-        let first = changes.first().map_or((pos, LAST), |(_, c)| c.pos);
-        if first <= st.head {
-            return false;
-        }
-        st.head = match (complete, changes.last()) {
+    /// The changes go to disk first: if that fails, nothing is added, and the source reads them again.
+    pub fn commit(&self, pos: u64, changes: Vec<(u32, Change)>, complete: bool) -> Result<bool> {
+        self.saw(pos);
+        let head = match (complete, changes.last()) {
             (false, Some((_, c))) => c.pos,
             _ => (pos, LAST),
         };
+        {
+            // Only the stream commits, so nothing changes between this read and the write below.
+            let st = self.state.read();
+            let first = changes.first().map_or((pos, LAST), |(_, c)| c.pos);
+            if first <= st.head {
+                return Ok(false);
+            }
+            if let Some(d) = &self.disk {
+                let records: Vec<(u32, &Change)> = changes.iter().filter_map(|(id, c)| Some((st.logs.get(id)?.tid, c))).collect();
+                if !records.is_empty() {
+                    d.append(&records, head).context("can't write the change log to DATA_DIR")?;
+                }
+            }
+        }
+        let mut st = self.state.write();
+        st.head = head;
         let mut touched = vec![];
         for (id, c) in changes {
             if let Some(log) = st.logs.get_mut(&id) {
-                log.changes.push(Arc::new(c));
+                log.changes.push_back(Arc::new(c));
                 touched.push(id);
             }
         }
@@ -319,11 +442,12 @@ impl Engine {
         if self.failing.swap(false, Ordering::Relaxed) {
             info!("replicating again");
         }
-        true
+        Ok(true)
     }
 
-    /// Drops changes older than KEEP (or past MAX_CHANGES) and returns the position the database may forget up
-    /// to: before the oldest change kept, and before `open` (a transaction still being read).
+    /// Drops changes older than KEEP (or past MAX_CHANGES) from memory and returns the position the database may
+    /// forget up to: before `open` (a transaction still being read), and before the oldest change kept in memory,
+    /// or, with the change log on disk, up to what is written there.
     pub fn prune(&self, open: Option<u64>) -> u64 {
         let mut st = self.state.write();
         let old = Instant::now().checked_sub(self.cfg.keep);
@@ -346,11 +470,34 @@ impl Engine {
             Some(p) => p - 1,
             None => st.seen.max(st.head.0),
         };
-        for log in st.logs.values() {
-            if let Some(first) = log.changes.first() {
-                ack = ack.min(first.pos.0 - 1);
+        drop(st);
+        if let Some(d) = &self.disk {
+            // Every change of a tracked table up to `ack` was appended by `commit`: once synced, the database may
+            // forget them.
+            if let Err(e) = d.sync() {
+                warn!("can't write the change log to DATA_DIR: {e:#}");
+                return self.acked.load(Ordering::Relaxed);
+            }
+            if let Err(e) = d.prune() {
+                warn!("can't delete old segments from DATA_DIR: {e:#}");
+            }
+        } else {
+            for log in self.state.read().logs.values() {
+                if let Some(first) = log.changes.front() {
+                    ack = ack.min(first.pos.0 - 1);
+                }
             }
         }
+        self.acked.fetch_max(ack, Ordering::Relaxed);
         ack
     }
+}
+
+/// What the change log on disk belongs to: the database (not its credentials) and the slot.
+fn owner(cfg: &Config) -> String {
+    let id = match url::Url::parse(&cfg.database_url) {
+        Ok(u) => format!("{}|{:?}|{:?}|{}", u.scheme(), u.host_str(), u.port(), u.path()),
+        Err(_) => cfg.database_url.clone(),
+    };
+    crate::sql::hash(&format!("{id}|{}", cfg.slot))
 }

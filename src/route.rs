@@ -78,8 +78,8 @@ impl Router {
             let missed: Vec<Arc<Change>> = engine.with_log(table, |log, _| {
                 let a = log.changes.partition_point(|c| c.pos <= done);
                 let b = log.changes.partition_point(|c| c.pos <= t.at);
-                log.changes[a..b.max(a)]
-                    .iter()
+                log.changes
+                    .range(a..b.max(a))
                     .filter(|c| keys_concern(&engine.source, c, &route.field, |k| added.contains(&k)))
                     .cloned()
                     .collect()
@@ -162,7 +162,7 @@ fn keys_concern(source: &Arc<dyn Source>, c: &Change, field: &str, mut wanted: i
 fn pump(engine: &Engine, table: u32, t: &mut Table) -> Vec<Arc<Notify>> {
     let (changes, head) = engine.with_log(table, |log, head| {
         let a = log.changes.partition_point(|c| c.pos <= t.at);
-        (log.changes[a..].to_vec(), head)
+        (log.changes.range(a..).cloned().collect::<Vec<_>>(), head)
     });
     let mut hits: HashMap<ShapeId, Vec<Arc<Change>>> = HashMap::new();
     for c in &changes {

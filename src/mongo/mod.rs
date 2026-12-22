@@ -369,17 +369,18 @@ impl Mongo {
             // inside it.
             match pending.filter(|x| ready.last().is_some_and(|(_, c)| c.pos.0 == x.pos)) {
                 Some(x) => {
-                    engine.commit(x.pos, std::mem::take(ready), false);
+                    engine.commit(x.pos, std::mem::take(ready), false)?;
                 }
                 None => {
                     if let Some((p, _)) = sealed {
-                        engine.commit(*p, std::mem::take(ready), true);
+                        engine.commit(*p, std::mem::take(ready), true)?;
                     }
                 }
             }
             if let Some(s) = sealed.take() {
                 self.tokens.lock().push_back(s);
             }
+            anyhow::Ok(())
         };
         loop {
             let Some(first) = rx.recv().await else { bail!("the change stream ended") };
@@ -403,7 +404,7 @@ impl Mongo {
                         if self.add(ev, px)? {
                             // Dropped, renamed: the next stream starts after it.
                             seal(pending.take().unwrap(), &mut ready, &mut sealed);
-                            flush(&mut ready, &mut sealed, None, &engine);
+                            flush(&mut ready, &mut sealed, None, &engine)?;
                             bail!("the change stream was invalidated (a dropped or renamed database)");
                         }
                         // Outside a transaction an event is all of its write: ready now, though more events of the
@@ -419,7 +420,7 @@ impl Mongo {
                             if pending.as_ref().is_some_and(|x| x.pos <= hw) {
                                 seal(pending.take().unwrap(), &mut ready, &mut sealed);
                             }
-                            flush(&mut ready, &mut sealed, pending.as_ref(), &engine);
+                            flush(&mut ready, &mut sealed, pending.as_ref(), &engine)?;
                             engine.saw(hw);
                             if pending.is_none() && (hw, LAST) > engine.head() {
                                 engine.advance(hw);
@@ -432,7 +433,7 @@ impl Mongo {
                     next = rx.try_recv().ok();
                 }
             }
-            flush(&mut ready, &mut sealed, pending.as_ref(), &engine);
+            flush(&mut ready, &mut sealed, pending.as_ref(), &engine)?;
             engine.ready_at(now);
             if tick.elapsed() >= Duration::from_secs(1) {
                 tick = Instant::now();
@@ -712,8 +713,35 @@ impl Source for Mongo {
                 }
                 values.push(vs);
             }
-            let f = filter::replace_selects(&d, &mut |i, field, _| doc! { field: { "$in": values[i].clone() } });
-            let docs = self.find_at(&coll, f, None, p).await?;
+            // A long list would make a command past MongoDB's 16 MB limit: the longest one, if the filter only
+            // grows with it, is split into parts, and the documents of each part joined.
+            let grows = filter::select_grows(&d);
+            let longest = (0..values.len()).filter(|&i| grows[i]).max_by_key(|&i| bson_size(&values[i]));
+            let parts: Vec<Vec<Bson>> = match longest {
+                Some(i) if bson_size(&values[i]) > IN_BYTES => split_values(&values[i], IN_BYTES),
+                _ => vec![],
+            };
+            let docs = if parts.len() > 1 {
+                let i = longest.expect("split");
+                let mut seen = std::collections::HashSet::new();
+                let mut docs = vec![];
+                for part in parts {
+                    let f = filter::replace_selects(&d, &mut |j, field, _| {
+                        let vs = if j == i { part.clone() } else { values[j].clone() };
+                        doc! { field: { "$in": vs } }
+                    });
+                    for doc in self.find_at(&coll, f, None, p).await? {
+                        // A document whose field has values in two parts matches both.
+                        if seen.insert(doc.get("_id").map(filter::Key::of)) {
+                            docs.push(doc);
+                        }
+                    }
+                }
+                docs
+            } else {
+                let f = filter::replace_selects(&d, &mut |i, field, _| doc! { field: { "$in": values[i].clone() } });
+                self.find_at(&coll, f, None, p).await?
+            };
             Ok((docs.iter().map(to_row).collect(), (p, LAST), None))
         }
         .boxed()
@@ -809,6 +837,38 @@ impl Source for Mongo {
     }
 }
 
+/// The most a first load puts in one `$in`, roughly, in bytes of BSON.
+const IN_BYTES: usize = 4 << 20;
+
+/// About how many bytes a value takes in a command's BSON.
+fn value_size(v: &Bson) -> usize {
+    match v {
+        Bson::String(s) => s.len() + 16,
+        Bson::Document(_) | Bson::Array(_) | Bson::Binary(_) => bson::to_vec(&doc! { "": v.clone() }).map_or(64, |b| b.len() + 8),
+        _ => 24,
+    }
+}
+
+fn bson_size(vs: &[Bson]) -> usize {
+    vs.iter().map(value_size).sum()
+}
+
+/// The values in parts of about `max` bytes each.
+fn split_values(vs: &[Bson], max: usize) -> Vec<Vec<Bson>> {
+    let mut parts = vec![vec![]];
+    let mut size = 0;
+    for v in vs {
+        let n = value_size(v);
+        if size + n > max && !parts.last().expect("one").is_empty() {
+            parts.push(vec![]);
+            size = 0;
+        }
+        size += n;
+        parts.last_mut().expect("one").push(v.clone());
+    }
+    parts
+}
+
 /// The collection's name from its tracked name `"db"."coll"`.
 pub fn table_coll(t: &Tracked) -> String {
     let n = &t.name[crate::sql::ident(&t.schema).len() + 2..t.name.len() - 1];
@@ -835,6 +895,15 @@ fn lookup_pipeline(d: &Document) -> (Vec<Document>, Document) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_value_lists_are_split() {
+        let vs: Vec<Bson> = (0..100).map(|i| Bson::String(format!("{i:04}"))).collect();
+        let parts = split_values(&vs, 200);
+        assert!(parts.len() > 5 && parts.iter().all(|p| bson_size(p) <= 200));
+        assert_eq!(parts.concat(), vs, "every value once, in order");
+        assert_eq!(split_values(&vs, 1).len(), 100, "a value larger than a part still goes, alone");
+    }
 
     #[test]
     fn json_of_documents() {

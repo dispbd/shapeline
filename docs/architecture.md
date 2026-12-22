@@ -17,7 +17,7 @@ flowchart LR
     subgraph sl [shapeline]
         direction LR
         SRC["Source<br/>postgres.rs · mongo/"]
-        ENG["Engine<br/>change log per table<br/>(memory, KEEP_SECONDS)"]
+        ENG["Engine<br/>change log per table<br/>(memory, KEEP_SECONDS;<br/>disk, DATA_DIR)"]
         EV{{"Condition evaluator<br/>Rust fast path<br/>or database fallback"}}
         LOGS["Shape logs<br/>one per table + where + columns + deps<br/>serialized messages"]
         RT["Router<br/>wakes per-user shapes<br/>only for their values"]
@@ -63,6 +63,7 @@ Three ideas carry the design:
 | [`access.rs`](../src/access.rs), [`metrics.rs`](../src/metrics.rs) | The secret (bearer or query, compared in constant time) and CORS behind a flag; `/metrics` in Prometheus's format. |
 | [`source.rs`](../src/source.rs) | The `Source` trait: what a database must provide (capture changes, first loads, evaluate a condition, read a shape's rows now, snapshot visibility). The engine and the protocol never know which database they read. |
 | [`engine.rs`](../src/engine.rs) | The change log: recent changes per table, the head position, readiness, pruning by age and count, reconnects. |
+| [`disk.rs`](../src/disk.rs) | The change log on disk (`DATA_DIR`): segment files with checksummed records, recovery after a crash, retention. |
 | [`postgres.rs`](../src/postgres.rs), [`pgoutput.rs`](../src/pgoutput.rs), [`sql.rs`](../src/sql.rs), [`tls.rs`](../src/tls.rs) | Postgres source: logical replication through one slot, a `pgoutput` decoder, first loads in a repeatable-read snapshot, values converted the way `to_jsonb` does; TLS for both connections by `sslmode`, as libpq reads it. |
 | [`predicate.rs`](../src/predicate.rs) | Compiles the safe part of a SQL `where` (`and`, `or`, `not`, comparisons, `in`, `is null`) to a Rust matcher. |
 | [`mongo/mod.rs`](../src/mongo/mod.rs), [`mongo/filter.rs`](../src/mongo/filter.rs), [`mongo/index.rs`](../src/mongo/index.rs) | MongoDB source: one change stream with resume tokens, snapshot first loads at a cluster time, an MQL matcher, and `$inSelect` rules kept in a Rust index. |
@@ -188,9 +189,19 @@ with no round trip and the router wakes only the shapes whose lists it touches. 
 
 ## Restarts and durability
 
-The change log lives in memory. Postgres keeps the rest: the slot is acknowledged only up to the oldest change
-still kept, so after a restart Postgres sends those changes again and the log is rebuilt; clients further behind
-than `KEEP_SECONDS` get `409 must-refetch` and load their shape again. MongoDB resume tokens are saved in the
+Without `DATA_DIR`, the change log lives in memory. Postgres keeps the rest: the slot is acknowledged only up to
+the oldest change still kept, so after a restart Postgres sends those changes again and the log is rebuilt;
+clients further behind than `KEEP_SECONDS` get `409 must-refetch` and load their shape again.
+
+With `DATA_DIR`, every change of a tracked table is also appended to segment files there (`src/disk.rs`), before
+it reaches memory. Each second the open segment is synced, and only then is the slot (or the MongoDB resume
+token) acknowledged, up to the head of the stream: the database no longer holds `KEEP_SECONDS` of WAL. Memory
+keeps the recent changes as before; a client behind them gets its pages from disk, evaluated for that request,
+one segment (16 MB) at a time, until it reaches what memory has. Those pages never change, so a caching proxy
+keeps them too. On start the tables of the log are tracked again before the stream starts, and the stream
+resumes after the last commit written, so clients from before a restart carry on from their offset. A torn end
+(a crash in the middle of a write) is cut off at the last whole commit; a log of another database or slot is
+discarded. Old segments go after `DISK_KEEP_SECONDS` or past `DISK_MAX_MB`; clients behind that load again. MongoDB resume tokens are saved in the
 `shapeline_state` collection with the collections clients follow. Handles include the database's system id, so a
 handle from another (or a restored) database is never taken for this one's.
 
@@ -203,4 +214,4 @@ handle from another (or a restored) database is never taken for this one's.
 | Logs per shape, messages serialized once | Fan-out becomes a byte copy; cost grows with shapes, not clients. | Memory per active shape (bounded by `KEEP_SECONDS` / `MAX_CHANGES`). |
 | Rust fast path, database fallback | Most real conditions are simple comparisons; anything subtle (collations, functions, subqueries) keeps the database's own meaning. | Fallback conditions cost one query per shape and batch. |
 | `Source` trait | Postgres and MongoDB behind one engine and one protocol. | The lowest common denominator is explicit: some features (row moves on Postgres, the index on MongoDB) are per source. |
-| Memory only (for now) | Simple and fast; Postgres's slot is the durable log. | A long outage means reloads; a disk log is [next](roadmap.md). |
+| Memory, and optionally a log on disk | Memory is simple and fast; the disk log (`DATA_DIR`) keeps days of changes in segment files, without a database engine. | Disk pages are evaluated per request, not kept per shape; shape logs themselves are rebuilt after a restart. |

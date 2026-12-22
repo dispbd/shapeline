@@ -586,3 +586,127 @@ async fn tls_by_sslmode() {
     assert!(fails("sslmode=verify-full").contains("TLS handshake"));
     assert!(fails("sslmode=verify-full&sslrootcert=/nonexistent/ca.pem").contains("sslrootcert=/nonexistent/ca.pem in DATABASE_URL: no such file"));
 }
+/// An empty directory for the change log on disk.
+fn data_dir(name: &str) -> String {
+    let dir = std::env::temp_dir().join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    dir.to_string_lossy().into_owned()
+}
+
+/// Whether the slot `slot` has been acknowledged past where the WAL is now.
+async fn acked_past_now(db: &Client, slot: &str) -> bool {
+    let now: String = db.query_one("select pg_current_wal_lsn()::text", &[]).await.unwrap().get(0);
+    for _ in 0..50 {
+        let r = db
+            .query_one(
+                "select confirmed_flush_lsn >= $2::text::pg_lsn from pg_replication_slots where slot_name = $1",
+                &[&slot, &now],
+            )
+            .await
+            .unwrap();
+        if r.get::<_, bool>(0) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn clients_behind_memory_read_from_disk() {
+    if pg_url().is_none() {
+        return;
+    }
+    let db = fresh_db(
+        "sl_pg_disk",
+        "create table todos (id int primary key, owner text, title text);
+         insert into todos values (1, 'ann', 'a');",
+    )
+    .await;
+    let dir = data_dir("sl_pg_disk");
+    let env = [("SLOT", "sl_pg_disk"), ("PUBLICATION", "sl_pg_disk"), ("DATA_DIR", &dir), ("MAX_CHANGES", "3")];
+    let svc = common::start(&db_url("sl_pg_disk"), 3320, &env).await;
+    let mut ann = Shape::new(&svc, &[("table", "todos"), ("where", r#""owner" = $1"#), ("params[1]", "ann")]);
+    // A condition only Postgres can evaluate.
+    let mut long = Shape::new(&svc, &[("table", "todos"), ("where", "length(title) > 2")]);
+    ann.until("first load", |s| s.titles() == titles(&["a"])).await;
+    long.until("first load", |s| s.rows.is_empty()).await;
+    let (sse_offset, sse_handle) = (ann.offset.clone(), ann.handle.clone().unwrap());
+
+    // Many transactions while the clients are away; memory keeps only the last three.
+    for i in 2..40 {
+        let owner = if i % 2 == 0 { "ann" } else { "bob" };
+        db.execute("insert into todos values ($1, $2, $3)", &[&i, &owner, &format!("t{i:03}")])
+            .await
+            .unwrap();
+    }
+    db.batch_execute("update todos set title = 'a-long' where id = 1").await.unwrap();
+    // With the changes on disk, the database may forget them right away.
+    assert!(acked_past_now(&db, "sl_pg_disk").await, "the slot is acknowledged up to what is written");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    // An SSE client from the same offset gets the old changes as events, then goes live.
+    let mut q = ann.query.clone();
+    q.extend([
+        ("offset".into(), sse_offset),
+        ("handle".into(), sse_handle),
+        ("live".into(), "true".into()),
+        ("live_sse".into(), "true".into()),
+    ]);
+    let mut res = reqwest::Client::new().get(&ann.url).query(&q).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let msgs = read_events(&mut res, |m| m.last().is_some_and(|l| l["headers"]["control"] == "up-to-date")).await;
+    let ops = ops(&msgs);
+    assert_eq!(ops.iter().filter(|o| o.starts_with("insert")).count(), 19, "{ops:?}");
+    assert!(ops.contains(&"update a-long".to_string()), "{ops:?}");
+    drop(res);
+
+    ann.until("catch up from disk", |s| s.rows.len() == 20).await;
+    long.until("catch up from disk", |s| s.rows.len() == 39).await;
+    assert_eq!((ann.refetches, long.refetches), (0, 0), "clients behind memory carry on from their offset");
+    db.batch_execute("insert into todos values (100, 'ann', 'live')").await.unwrap();
+    ann.until("live after catching up", |s| s.rows.len() == 21).await;
+}
+
+#[tokio::test]
+async fn restarts_carry_on_from_disk() {
+    if pg_url().is_none() {
+        return;
+    }
+    let db = fresh_db(
+        "sl_pg_restart",
+        "create table todos (id int primary key, title text);
+         insert into todos values (1, 'a');",
+    )
+    .await;
+    let dir = data_dir("sl_pg_restart");
+    let env = [
+        ("SLOT", "sl_pg_restart"),
+        ("PUBLICATION", "sl_pg_restart"),
+        ("DATA_DIR", &dir),
+        ("MAX_CHANGES", "2"),
+    ];
+    let svc = common::start(&db_url("sl_pg_restart"), 3321, &env).await;
+    let mut s = Shape::new(&svc, &[("table", "todos")]);
+    s.until("first load", |s| s.titles() == titles(&["a"])).await;
+    // Changes the database forgets before the restart (they are acknowledged), and changes made while it is down.
+    for i in 2..12 {
+        db.execute("insert into todos values ($1, 'b')", &[&i]).await.unwrap();
+    }
+    assert!(acked_past_now(&db, "sl_pg_restart").await);
+    drop(svc);
+    db.batch_execute("insert into todos values (50, 'down'); delete from todos where id = 2")
+        .await
+        .unwrap();
+    let svc = common::start(&db_url("sl_pg_restart"), 3321, &env).await;
+    s.url = format!("{}/v1/shape", svc.url);
+    s.until("after the restart", |s| s.rows.len() == 11 && s.titles().contains(&"down".to_string()))
+        .await;
+    assert_eq!(s.refetches, 0, "the client goes on from its offset");
+
+    // A new client of the same shape, and live changes, as usual.
+    let mut fresh = Shape::new(&svc, &[("table", "todos")]);
+    fresh.until("first load", |f| f.rows.len() == 11).await;
+    db.batch_execute("update todos set title = 'a2' where id = 1").await.unwrap();
+    s.until("live", |s| s.titles().contains(&"a2".to_string())).await;
+}

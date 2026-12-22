@@ -91,7 +91,7 @@ MongoDB needs no `deps`: rules use `$inSelect` in the filter, and the service fi
 |---|---|---|
 | `400` | The database refuses the request: a bad condition, a missing table or column. | Fix the request. |
 | `401` | `SECRET` is set and the request carries neither `Authorization: Bearer <secret>` nor `secret=`. | |
-| `409` + `must-refetch` | The client is behind what is kept (`KEEP_SECONDS`, `MAX_CHANGES`), a table was truncated, or a MongoDB change came without its images. | Electric's clients load the shape again. |
+| `409` + `must-refetch` | The client is behind what is kept (`KEEP_SECONDS`, `MAX_CHANGES`, or `DISK_KEEP_SECONDS` and `DISK_MAX_MB` with `DATA_DIR`), a table was truncated, or a MongoDB change came without its images. | Electric's clients load the shape again. |
 | `503` + `Retry-After` | The stream is starting, or the database can't answer now. | Clients retry. |
 
 `GET /v1/health` answers `{"status":"active"}` once the service has caught up with the database and while its
