@@ -2,8 +2,10 @@
 //!
 //! One extension: `deps`, a JSON list of `{ "table", "where", "params" }`. Each names another table that the
 //! shape's `where` reads in a subquery, with the condition that picks the rows it reads. When such a row
-//! changes, clients of the shape load it again, so a rule like "todos of the lists I'm a member of" stays right.
-//! (A MongoDB source finds these in the condition itself, and may follow them without a reload: see `mongo`.)
+//! changes, the shape's rows are read again once and the rows that entered or left are sent as inserts and
+//! deletes (where the source can read them, see `Source::rows_now`; otherwise clients load the shape again), so a
+//! rule like "todos of the lists I'm a member of" stays right. (A MongoDB source finds these in the condition
+//! itself and follows them with its own index: see `mongo`.)
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
