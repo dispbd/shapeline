@@ -1,5 +1,6 @@
 //! shapeline: a sync service that speaks Electric's shape protocol, over Postgres or MongoDB.
 
+mod disk;
 mod engine;
 mod mongo;
 mod pgoutput;
@@ -42,6 +43,11 @@ pub struct Config {
     /// MongoDB: how rules with `$inSelect` follow the collections they read: `index` (in the service) or
     /// `lookup` (MongoDB's `$lookup` on each batch, and a reload when a row they read changes).
     pub subqueries: String,
+    /// Where the change log on disk lives; memory only when unset.
+    pub data_dir: Option<std::path::PathBuf>,
+    /// Changes are kept on disk this long, and at most this many bytes of them.
+    pub disk_keep: Duration,
+    pub disk_max_bytes: u64,
 }
 
 /// Like Electric's: `active` once the stream has caught up and while it is up, else 503 with why.
@@ -106,6 +112,9 @@ impl Config {
             pool_size: env("POOL_SIZE", 16)?,
             query_timeout: Duration::from_millis(env("QUERY_TIMEOUT_MS", 60_000)?),
             subqueries: env("SUBQUERIES", "index".to_string())?,
+            data_dir: std::env::var_os("DATA_DIR").filter(|d| !d.is_empty()).map(Into::into),
+            disk_keep: Duration::from_secs(env("DISK_KEEP_SECONDS", 7 * 24 * 3600)?),
+            disk_max_bytes: env::<u64>("DISK_MAX_MB", 4096)? << 20,
         };
         anyhow::ensure!(
             matches!(cfg.subqueries.as_str(), "index" | "lookup"),
@@ -132,7 +141,8 @@ async fn main() -> Result<()> {
         postgres::Postgres::new(cfg.clone())?
     };
     source.prepare().await?;
-    let engine = engine::Engine::new(cfg, source);
+    let engine = engine::Engine::new(cfg, source)?;
+    engine.restore().await;
     // Replication runs for as long as the service does; if it dies (a bug), so does the service, rather than
     // serve shapes that silently stop changing.
     let replication = tokio::spawn(engine.clone().replicate());

@@ -178,14 +178,7 @@ impl Index {
     fn dep_changes(&self, engine: &Engine, a: Pos, b: Pos) -> Option<Vec<(usize, Arc<Change>)>> {
         let mut out = vec![];
         for (k, s) in self.specs.iter().enumerate() {
-            let part = engine.with_log(s.dep, |log, _| {
-                if log.floor > a {
-                    return None;
-                }
-                let x = log.changes.partition_point(|c| c.pos <= a);
-                let y = log.changes.partition_point(|c| c.pos <= b);
-                Some(log.changes[x..y.max(x)].to_vec())
-            })?;
+            let part = changes(engine, s.dep, a, b)?;
             out.extend(part.into_iter().map(|c| (k, c)));
         }
         out.sort_by_key(|(_, c)| c.pos);
@@ -212,6 +205,15 @@ impl Index {
         }
         Ok(out)
     }
+}
+
+/// The changes of a collection in (a, b], from memory or disk; `None` when they are no longer kept (or can't be
+/// read), which makes clients load the shape again.
+fn changes(engine: &Engine, id: u32, a: Pos, b: Pos) -> Option<Vec<Arc<Change>>> {
+    engine.changes(id, a, b).unwrap_or_else(|e| {
+        tracing::warn!("can't read old changes: {e:#}");
+        None
+    })
 }
 
 impl Indexed for Index {
@@ -260,11 +262,15 @@ impl Indexed for Index {
             // it added may be anywhere after.
             let main: Vec<Arc<Change>> = match hits {
                 Some(h) if deps.is_empty() => h.into_iter().filter(|c| c.pos > from && c.pos <= to).collect(),
-                _ => engine.with_log(self.table, |log, _| {
-                    let x = log.changes.partition_point(|c| c.pos <= from);
-                    let y = log.changes.partition_point(|c| c.pos <= to);
-                    log.changes[x..y.max(x)].to_vec()
-                }),
+                _ => match changes(engine, self.table, from, to) {
+                    Some(c) => c,
+                    None => {
+                        if in_place {
+                            st.sets = sets;
+                        }
+                        return Ok(lost);
+                    }
+                },
             };
             let mut out = Computed {
                 changes: Vec::with_capacity(main.len()),

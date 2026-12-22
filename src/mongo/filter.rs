@@ -146,6 +146,31 @@ pub fn selects(d: &Document) -> Vec<Select> {
     out
 }
 
+/// For each subquery, in the order of `selects`: whether the filter only matches more documents as the subquery
+/// gives more values (it isn't under a `$nor`). Such a subquery's values can be split into parts, and the
+/// documents matched with each part joined.
+pub fn select_grows(d: &Document) -> Vec<bool> {
+    let mut out = vec![];
+    grows_in(d, true, &mut out);
+    out
+}
+
+fn grows_in(d: &Document, positive: bool, out: &mut Vec<bool>) {
+    for (k, v) in d {
+        match (k.as_str(), v) {
+            ("$and" | "$or" | "$nor", Bson::Array(a)) => {
+                for x in a {
+                    if let Bson::Document(x) = x {
+                        grows_in(x, positive && k != "$nor", out);
+                    }
+                }
+            }
+            (k, Bson::Document(ops)) if !k.starts_with('$') && ops.contains_key("$inSelect") => out.push(positive),
+            _ => {}
+        }
+    }
+}
+
 fn visit_selects(d: &Document, f: &mut impl FnMut(&str, &Select)) {
     for (k, v) in d {
         match (k.as_str(), v) {
@@ -548,6 +573,14 @@ mod tests {
 
     fn f(s: &str) -> Filter {
         Filter::compile(&parse(s, &["ann".into(), "3".into()]).unwrap(), true).expect("compiles")
+    }
+
+    #[test]
+    fn subqueries_under_nor_dont_grow() {
+        let sel = |f: &str| doc! { "$inSelect": { "from": f, "select": "id", "where": {} } };
+        let d = doc! { "a": sel("x"), "$or": [{ "b": sel("y") }], "$nor": [{ "c": sel("z") }] };
+        assert_eq!(selects(&d).iter().map(|s| s.from.clone()).collect::<Vec<_>>(), ["x", "y", "z"]);
+        assert_eq!(select_grows(&d), [true, true, false]);
     }
 
     #[test]

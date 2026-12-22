@@ -191,7 +191,7 @@ impl Postgres {
                             engine.saw(end_lsn.as_u64());
                             // After a reconnect the server may send again what is already here; `commit` skips it.
                             if let Some((lsn, _, changes)) = tx.take() {
-                                engine.commit(lsn, changes, true);
+                                engine.commit(lsn, changes, true)?;
                             }
                         }
                         ReplicationEvent::KeepAlive { wal_end, .. } => engine.saw(wal_end.as_u64()),
@@ -492,14 +492,10 @@ async fn evaluate_now(pool: &Pool, sql_name: &str, path: Option<String>, timeout
 /// the same whichever way it reached the client.
 fn values(rel: &Relation, row: TextRow, types: &HashMap<u32, Ty>) -> Row {
     let mut out = Map::with_capacity(row.len());
-    let mut i = 0;
-    for (name, v) in row {
-        // Values come in column order, less the unchanged TOAST ones: the next column by that name.
-        let at = (i..rel.columns.len()).chain(0..i).find(|&k| rel.columns[k].name == name);
-        let oid = at.map_or(0, |k| rel.columns[k].type_oid);
-        i = at.map_or(i, |k| k + 1);
-        let ty = types.get(&oid).copied().unwrap_or(Ty::plain(oid));
-        out.insert(name, v.map_or(Value::Null, |s| json_of(ty, s)));
+    for (i, v) in row {
+        let col = &rel.columns[i];
+        let ty = types.get(&col.type_oid).copied().unwrap_or(Ty::plain(col.type_oid));
+        out.insert(col.name.clone(), v.map_or(Value::Null, |s| json_of(ty, s)));
     }
     out
 }

@@ -83,8 +83,11 @@ filter in JSON. See [docs/mongodb.md](docs/mongodb.md).
 | `PORT` | `3100` | |
 | `SLOT`, `PUBLICATION` | `shapeline` | Replication slot and publication names |
 | `INSTALL` | `true` | Create the publication, add tables and set `REPLICA IDENTITY FULL` as tables are asked for |
-| `KEEP_SECONDS` | `600` | How long changes are kept; a client further behind loads its shape again |
-| `MAX_CHANGES` | `100000` | Changes kept per table |
+| `KEEP_SECONDS` | `600` | How long changes are kept in memory; a client further behind reads from `DATA_DIR`, or loads its shape again without it |
+| `MAX_CHANGES` | `100000` | Changes kept in memory per table |
+| `DATA_DIR` | | Keep every change on disk here too: restarts and clients far behind carry on from their offset, and the slot is acknowledged as soon as changes are written ([architecture](docs/architecture.md#restarts-and-durability)) |
+| `DISK_KEEP_SECONDS` | `604800` | How long changes are kept in `DATA_DIR` (7 days) |
+| `DISK_MAX_MB` | `4096` | The most `DATA_DIR` keeps; the oldest changes go first |
 | `LONG_POLL_MS` | `20000` | How long a live request waits for a change |
 | `SECRET` | | When set, every request must carry `secret=<value>` |
 | `POOL_SIZE` | `16` | Database connections for first loads and evaluations |
@@ -113,8 +116,8 @@ A proof of concept, built to answer one question for the [Bolide](https://github
 is a sync engine in its own process, in Rust, worth having next to Electric and an in-app TypeScript engine?
 The benchmarks say yes for fan-out and write rate. What it doesn't do yet:
 
-- The change log is in memory: a restart replays what is kept from the slot, and a client further behind than
-  `KEEP_SECONDS` loads its shapes again. A log on disk is the next step.
+- Without `DATA_DIR`, the change log is in memory: a restart replays what is kept from the slot, and a client
+  further behind than `KEEP_SECONDS` loads its shapes again.
 - One instance per slot; no cluster.
 - A table's columns are read once; restart after changing a synced table's columns.
 - A composite-type column comes out as its text form in changes (`(1,x)`), though `to_jsonb` gives an object in

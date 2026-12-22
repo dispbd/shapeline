@@ -18,8 +18,9 @@ pub struct Relation {
     pub columns: Vec<Column>,
 }
 
-/// A row as text values in column order; `None` is SQL null. Unchanged TOAST values are left out.
-pub type TextRow = Vec<(String, Option<String>)>;
+/// A row as text values by the index of their column in the relation, in column order; `None` is SQL null.
+/// Unchanged TOAST values are left out.
+pub type TextRow = Vec<(usize, Option<String>)>;
 
 #[derive(Debug)]
 pub enum Message {
@@ -70,12 +71,12 @@ impl<'a> Reader<'a> {
         let n = self.i16()? as usize;
         let mut row = Vec::with_capacity(n);
         for i in 0..n {
-            let name = rel.columns.get(i).context("pgoutput: more values than columns")?.name.clone();
+            anyhow::ensure!(i < rel.columns.len(), "pgoutput: more values than columns");
             match self.u8()? {
-                b'n' => row.push((name, None)),
+                b'n' => row.push((i, None)),
                 b't' => {
                     let len = self.i32()? as usize;
-                    row.push((name, Some(String::from_utf8(self.take(len)?.to_vec())?)));
+                    row.push((i, Some(String::from_utf8(self.take(len)?.to_vec())?)));
                 }
                 b'u' => {}
                 k => bail!("pgoutput: unexpected column kind {:?}", k as char),
@@ -135,7 +136,7 @@ pub fn decode(buf: &[u8], relations: &HashMap<u32, Relation>) -> Result<Message>
             if let Some(old) = &old {
                 for (k, v) in old {
                     if !new.iter().any(|(n, _)| n == k) {
-                        new.push((k.clone(), v.clone()));
+                        new.push((*k, v.clone()));
                     }
                 }
             }
@@ -193,7 +194,7 @@ mod tests {
         m.push(b'N');
         m.extend(tuple(&[Some("1"), None]));
         match decode(&m, &rel()).unwrap() {
-            Message::Insert { relation: 7, new } => assert_eq!(new, vec![("id".into(), Some("1".into())), ("title".into(), None)]),
+            Message::Insert { relation: 7, new } => assert_eq!(new, vec![(0, Some("1".into())), (1, None)]),
             other => panic!("{other:?}"),
         }
     }
@@ -208,7 +209,7 @@ mod tests {
         m.extend(2i16.to_be_bytes());
         m.extend([b't', 0, 0, 0, 1, b'1', b'u']);
         match decode(&m, &rel()).unwrap() {
-            Message::Update { new, old: Some(_), .. } => assert_eq!(new[1], ("title".into(), Some("long".into()))),
+            Message::Update { new, old: Some(_), .. } => assert_eq!(new[1], (1, Some("long".into()))),
             other => panic!("{other:?}"),
         }
     }
