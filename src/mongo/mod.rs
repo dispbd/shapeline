@@ -608,6 +608,7 @@ impl Source for Mongo {
                 columns: vec![],
                 pk: vec!["_id".into()],
                 types: HashMap::new(),
+                layout: 0,
             })
         }
         .boxed()

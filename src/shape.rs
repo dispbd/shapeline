@@ -94,8 +94,9 @@ pub struct Shapes {
     evaluations: Mutex<HashMap<String, EvalFuture>>,
     /// Shape logs by handle base.
     logs: Mutex<HashMap<String, Arc<ShapeLog>>>,
-    /// Conditions compiled for evaluation here, by table and condition; `None` where the database must evaluate.
-    predicates: Mutex<HashMap<(u32, String), Compiled>>,
+    /// Conditions compiled for evaluation here, by table, its layout and condition; `None` where the database
+    /// must evaluate.
+    predicates: Mutex<HashMap<(u32, u64, String), Compiled>>,
     loads: AtomicU64,
     router: Arc<crate::route::Router>,
     pub metrics: crate::metrics::Metrics,
@@ -309,10 +310,19 @@ async fn serve(s: &Arc<Shapes>, q: &[(String, String)]) -> Result<Response> {
     }
 
     let system = source.system_id();
-    let deps_key: Vec<String> = deps.iter().map(|(t, w)| format!("{}|{}", t.name, w)).collect();
+    // The tables' layouts too: after a change of their columns, old handles name another shape, whose clients
+    // load again.
+    let deps_key: Vec<String> = deps.iter().map(|(t, w)| format!("{}|{:x}|{}", t.name, t.layout, w)).collect();
     let base = format!(
         "r-{}",
-        hash(&format!("{system}|{}|{:?}|{}|{}", table.name, req.columns, cond, deps_key.join("|")))
+        hash(&format!(
+            "{system}|{}|{:x}|{:?}|{}|{}",
+            table.name,
+            table.layout,
+            req.columns,
+            cond,
+            deps_key.join("|")
+        ))
     );
     let fresh = || format!("{base}-{:x}", s.loads.fetch_add(1, Ordering::Relaxed) ^ (std::process::id() as u64) << 40);
     let refetch = || {
@@ -1055,11 +1065,12 @@ async fn follow(s: Arc<Shapes>, log: std::sync::Weak<ShapeLog>, oids: Vec<u32>) 
 pub async fn sweep(s: Arc<Shapes>) {
     loop {
         tokio::time::sleep(Duration::from_secs(30)).await;
-        let used: std::collections::HashSet<(u32, String)> = {
+        let used: std::collections::HashSet<(u32, u64, String)> = {
             let mut logs = s.logs.lock();
             logs.retain(|_, l| l.data.read().used.elapsed() < Duration::from_secs(300));
             logs.values()
-                .flat_map(|l| std::iter::once((l.table.id, l.where_sql.clone())).chain(l.deps.iter().map(|(t, w)| (t.id, w.clone()))))
+                .flat_map(|l| std::iter::once((&l.table, &l.where_sql)).chain(l.deps.iter().map(|(t, w)| (t, w))))
+                .map(|(t, w)| (t.id, t.layout, w.clone()))
                 .collect()
         };
         s.parts.lock().retain(|_, p| p.used.elapsed() < Duration::from_secs(300));
@@ -1076,7 +1087,7 @@ async fn evaluate(s: &Arc<Shapes>, table: &Tracked, cond: &str, changes: &[Arc<C
     let compiled = s
         .predicates
         .lock()
-        .entry((table.id, cond.to_owned()))
+        .entry((table.id, table.layout, cond.to_owned()))
         .or_insert_with(|| source.compile(table, cond))
         .clone();
     if let Some(p) = compiled {
