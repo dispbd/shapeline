@@ -1,6 +1,8 @@
 //! shapeline: a sync service that speaks Electric's shape protocol, over Postgres or MongoDB.
 
+mod access;
 mod engine;
+mod metrics;
 mod mongo;
 mod pgoutput;
 mod postgres;
@@ -9,12 +11,13 @@ mod route;
 mod shape;
 mod source;
 mod sql;
+mod tls;
 
 use std::str::FromStr;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use axum::http::{header, HeaderValue, Method};
+use axum::http::header;
 use axum::routing::get;
 use axum::serve::ListenerExt;
 use axum::Router;
@@ -34,8 +37,10 @@ pub struct Config {
     pub max_changes: usize,
     /// How long a live request waits for a change before it answers "still up to date".
     pub long_poll: Duration,
-    /// When set, every request must carry `secret=<this>`.
+    /// When set, shape requests and `/metrics` must carry it, as `Authorization: Bearer <this>` or `secret=<this>`.
     pub secret: Option<String>,
+    /// The origins browsers may call from (none by default: the service belongs behind the app).
+    pub cors: access::Cors,
     pub pool_size: usize,
     /// The longest a query that runs a shape's condition (a first load, an evaluation) may take.
     pub query_timeout: Duration,
@@ -103,6 +108,7 @@ impl Config {
             max_changes: env("MAX_CHANGES", 100_000)?,
             long_poll: Duration::from_millis(env("LONG_POLL_MS", 20_000)?),
             secret: std::env::var("SECRET").ok().filter(|s| !s.is_empty()),
+            cors: access::Cors::parse(&std::env::var("CORS_ORIGINS").unwrap_or_default())?,
             pool_size: env("POOL_SIZE", 16)?,
             query_timeout: Duration::from_millis(env("QUERY_TIMEOUT_MS", 60_000)?),
             subqueries: env("SUBQUERIES", "index".to_string())?,
@@ -126,13 +132,16 @@ async fn main() -> Result<()> {
         .init();
     let cfg = Config::from_env()?;
     let port = cfg.port;
+    if cfg.secret.is_none() {
+        tracing::warn!("SECRET is not set: anyone who can reach this port can read any table the database user can");
+    }
     let source: std::sync::Arc<dyn source::Source> = if cfg.database_url.starts_with("mongodb://") || cfg.database_url.starts_with("mongodb+srv://") {
         mongo::Mongo::new(cfg.clone()).await?
     } else {
         postgres::Postgres::new(cfg.clone())?
     };
     source.prepare().await?;
-    let engine = engine::Engine::new(cfg, source);
+    let engine = engine::Engine::new(cfg.clone(), source);
     // Replication runs for as long as the service does; if it dies (a bug), so does the service, rather than
     // serve shapes that silently stop changing.
     let replication = tokio::spawn(engine.clone().replicate());
@@ -143,25 +152,19 @@ async fn main() -> Result<()> {
         }
     });
 
-    let cors = |res: axum::response::Response| async move {
-        let mut res = res;
-        let h = res.headers_mut();
-        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
-        h.insert(
-            header::ACCESS_CONTROL_EXPOSE_HEADERS,
-            HeaderValue::from_static("electric-handle, electric-offset, electric-schema, electric-cursor, electric-up-to-date"),
-        );
-        h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static(Method::GET.as_str()));
-        res
-    };
     let shapes = shape::Shapes::new(engine);
     tokio::spawn(shape::sweep(shapes.clone()));
+    let secret = std::sync::Arc::new(cfg.secret.clone());
+    let cors = std::sync::Arc::new(cfg.cors.clone());
+    // Probes stay open: an orchestrator calls them without the secret.
     let app = Router::new()
         .route("/v1/shape", get(shape::handle))
+        .route("/metrics", get(metrics::handle))
+        .route_layer(axum::middleware::from_fn_with_state(secret, access::secret))
         .route("/health", get(|| async { "ok" }))
         .route("/v1/health", get(health))
         .with_state(shapes)
-        .layer(axum::middleware::map_response(cors));
+        .layer(axum::middleware::from_fn_with_state(cors, access::cors));
     // Long-poll answers are small: without TCP_NODELAY, Nagle's algorithm holds them back for a delayed ACK.
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?.tap_io(|tcp| {
         let _ = tcp.set_nodelay(true);

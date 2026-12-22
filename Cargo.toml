@@ -18,10 +18,12 @@ futures = "0.3"
 mongodb = "3"
 parking_lot = "0.12"
 pgwire-replication = "0.5"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 tokio = { version = "1", features = ["full"] }
 tokio-postgres = "0.7"
+tokio-postgres-rustls = "0.14"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"

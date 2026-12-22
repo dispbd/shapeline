@@ -60,9 +60,10 @@ Three ideas carry the design:
 | Module | Role |
 |---|---|
 | [`main.rs`](../src/main.rs) | Configuration from the environment, picks the source from `DATABASE_URL`, wires the HTTP routes, health, graceful shutdown. |
+| [`access.rs`](../src/access.rs), [`metrics.rs`](../src/metrics.rs) | The secret (bearer or query, compared in constant time) and CORS behind a flag; `/metrics` in Prometheus's format. |
 | [`source.rs`](../src/source.rs) | The `Source` trait: what a database must provide (capture changes, first loads, evaluate a condition, read a shape's rows now, snapshot visibility). The engine and the protocol never know which database they read. |
 | [`engine.rs`](../src/engine.rs) | The change log: recent changes per table, the head position, readiness, pruning by age and count, reconnects. |
-| [`postgres.rs`](../src/postgres.rs), [`pgoutput.rs`](../src/pgoutput.rs), [`sql.rs`](../src/sql.rs) | Postgres source: logical replication through one slot, a `pgoutput` decoder, first loads in a repeatable-read snapshot, values converted the way `to_jsonb` does. |
+| [`postgres.rs`](../src/postgres.rs), [`pgoutput.rs`](../src/pgoutput.rs), [`sql.rs`](../src/sql.rs), [`tls.rs`](../src/tls.rs) | Postgres source: logical replication through one slot, a `pgoutput` decoder, first loads in a repeatable-read snapshot, values converted the way `to_jsonb` does; TLS for both connections by `sslmode`, as libpq reads it. |
 | [`predicate.rs`](../src/predicate.rs) | Compiles the safe part of a SQL `where` (`and`, `or`, `not`, comparisons, `in`, `is null`) to a Rust matcher. |
 | [`mongo/mod.rs`](../src/mongo/mod.rs), [`mongo/filter.rs`](../src/mongo/filter.rs), [`mongo/index.rs`](../src/mongo/index.rs) | MongoDB source: one change stream with resume tokens, snapshot first loads at a cluster time, an MQL matcher, and `$inSelect` rules kept in a Rust index. |
 | [`shape.rs`](../src/shape.rs) | The protocol and the shape logs: request parsing, first loads, live long polls, cache headers, moving rows in and out when a dependency changes. |
