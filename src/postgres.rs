@@ -9,7 +9,7 @@ use anyhow::{bail, Context, Result};
 use deadpool_postgres::Pool;
 use futures::future::{BoxFuture, FutureExt};
 use parking_lot::RwLock;
-use pgwire_replication::{Lsn, ReplicationClient, ReplicationConfig, ReplicationEvent, TlsConfig};
+use pgwire_replication::{Lsn, ReplicationClient, ReplicationConfig, ReplicationEvent};
 use serde_json::{json, Map, Value};
 
 use crate::engine::{Change, Engine, Op, Pos, Row, Tracked, LAST};
@@ -17,6 +17,7 @@ use crate::pgoutput::{self, Message, Relation, TextRow};
 use crate::predicate::{self, Predicate};
 use crate::source::{Evaluated, Loaded, Matcher, Read, Source};
 use crate::sql::{ident, inline_params, literal, qualified_table};
+use crate::tls::Tls;
 use crate::Config;
 
 const MARK: &str = "shapeline";
@@ -25,6 +26,7 @@ const ROW: &str = "\"shapeline row\"";
 
 pub struct Postgres {
     cfg: Config,
+    tls: Tls,
     pub pool: Pool,
     system_id: RwLock<String>,
     /// How the values of each column type of a tracked table become JSON, by the type's oid (see `Ty`).
@@ -51,13 +53,16 @@ type OpenTx = (u64, u32, Vec<(u32, Change)>);
 
 impl Postgres {
     pub fn new(cfg: Config) -> Result<Arc<Self>> {
-        let mut pg: tokio_postgres::Config = cfg.database_url.parse().context("DATABASE_URL is not a Postgres URL")?;
+        let (tls, url) = Tls::from_url(&cfg.database_url)?;
+        let mut pg: tokio_postgres::Config = url.parse().context("DATABASE_URL is not a Postgres URL")?;
+        pg.ssl_mode(tls.pg_mode());
         // The same text formats as the replication stream, so first loads and changes give the same JSON.
         pg.options("-c DateStyle=ISO -c TimeZone=UTC -c extra_float_digits=1");
-        let manager = deadpool_postgres::Manager::new(pg, tokio_postgres::NoTls);
+        let manager = deadpool_postgres::Manager::new(pg, tls.connector()?);
         let pool = Pool::builder(manager).max_size(cfg.pool_size).build()?;
         Ok(Arc::new(Postgres {
             cfg,
+            tls,
             pool,
             system_id: Default::default(),
             types: Default::default(),
@@ -113,7 +118,7 @@ impl Postgres {
                 .next()
                 .unwrap_or_default()
         };
-        let mut rc = ReplicationConfig::new(
+        let rc = ReplicationConfig::new(
             url.host_str().unwrap_or("localhost"),
             decode(url.username()),
             decode(url.password().unwrap_or("")),
@@ -128,10 +133,8 @@ impl Postgres {
         .with_application_name("shapeline")
         // Values are turned into JSON as `to_jsonb` would (see `typed`), which needs a known text format.
         .with_options("-c DateStyle=ISO -c TimeZone=UTC -c extra_float_digits=1")
-        .with_buffer_size(8192);
-        if !url.query_pairs().any(|(k, v)| k == "sslmode" && v != "disable") {
-            rc = rc.with_tls(TlsConfig::disabled());
-        }
+        .with_buffer_size(8192)
+        .with_tls(self.tls.replication());
         let mut client = ReplicationClient::connect(rc).await?;
         let id = db.query_one("select system_identifier::text from pg_control_system()", &[]).await;
         *self.system_id.write() = id.map(|r| r.get(0)).unwrap_or_default();
@@ -229,6 +232,13 @@ impl Source for Postgres {
             let scs: String = db.query_one("show standard_conforming_strings", &[]).await?.get(0);
             if scs != "on" {
                 bail!("shapeline needs standard_conforming_strings=on (the default).");
+            }
+            let keep: String = db.query_one("show max_slot_wal_keep_size", &[]).await?.get(0);
+            if keep == "-1" {
+                tracing::warn!(
+                    "max_slot_wal_keep_size is unlimited: while shapeline is stopped, its slot keeps every WAL file and the \
+                     disk can fill up. Consider a limit such as 10GB (clients then load their shapes again after a long outage)."
+                );
             }
             if self.cfg.install {
                 let p = &self.cfg.publication;
@@ -390,6 +400,53 @@ impl Source for Postgres {
 
     fn seen_by(&self, snapshot: &str, change: &Change) -> bool {
         !invisible(snapshot, change.xid)
+    }
+
+    fn metrics<'a>(&'a self, engine: &'a Engine, out: &'a mut String) -> BoxFuture<'a, ()> {
+        async move {
+            let row = async {
+                let db = self.pool.get().await?;
+                let sql = "select pg_current_wal_lsn()::text, pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)::float8, \
+                           safe_wal_size::float8 from pg_replication_slots where slot_name = $1";
+                anyhow::Ok(db.query_opt(sql, &[&self.cfg.slot]).await?)
+            };
+            let row = match tokio::time::timeout(Duration::from_secs(5), row).await {
+                Ok(Ok(Some(r))) => r,
+                Ok(Ok(None)) => return,
+                Ok(Err(e)) => return tracing::debug!("slot metrics: {e:#}"),
+                Err(_) => return tracing::debug!("slot metrics: timed out"),
+            };
+            use crate::metrics::sample;
+            if let Ok(lsn) = Lsn::parse(&row.get::<_, String>(0)) {
+                let lag = lsn.as_u64().saturating_sub(engine.seen());
+                sample(
+                    out,
+                    "shapeline_replication_lag_bytes",
+                    "gauge",
+                    "WAL written by Postgres and not yet received.",
+                    lag as f64,
+                );
+            }
+            if let Some(retained) = row.get::<_, Option<f64>>(1) {
+                sample(
+                    out,
+                    "shapeline_slot_retained_wal_bytes",
+                    "gauge",
+                    "WAL the slot keeps on the Postgres server (about KEEP_SECONDS of writes while shapeline runs).",
+                    retained,
+                );
+            }
+            if let Some(safe) = row.get::<_, Option<f64>>(2) {
+                sample(
+                    out,
+                    "shapeline_slot_safe_wal_bytes",
+                    "gauge",
+                    "WAL that can still be written before the slot is lost (with max_slot_wal_keep_size).",
+                    safe,
+                );
+            }
+        }
+        .boxed()
     }
 
     fn system_id(&self) -> String {
