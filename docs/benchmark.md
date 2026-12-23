@@ -119,36 +119,45 @@ for the whole table. *Cold* is one client loading it while the service has nothi
 clients loading the same shape at once. Each client follows the load to the end (shapeline's parts of
 `CHUNK_ROWS` = 10,000 rows, Electric's chunks) and checks that it got every row.
 
+Measured again on 2026-12-23 with the clients of a shape sharing its first load (`SNAPSHOT_MAX_MB`, see
+[protocol.md](protocol.md#shared-first-loads)), on a fresh VM of the same size, with Electric tuned as above and
+rerun on the same VM. `SNAPSHOT_MAX_MB=0` is how every shapeline load worked before: each client reads Postgres.
+Varnish had `VARNISH_SIZE=2G` (with the default 100 MB, Electric's 500,000-row load broke off mid-response).
+
 | Service | Rows | Size | Cold load, 1 client | Clients | All warm loads done | Per client (p50 / p95) | RSS before | RSS peak | Errors |
 |---|---|---|---|---|---|---|---|---|---|
-| shapeline | 100000 | 22 MB | 0.69 s | 100 | 22.45 s | 22.36 / 22.38 s | 11 MB | 139 MB | 0 |
-| shapeline, one response (`CHUNK_ROWS` = 10M) | 100000 | 22 MB | 0.76 s | 100 | 17.76 s | 10.31 / 17.27 s | 11 MB | 1075 MB | 0 |
-| Electric, tuned | 100000 | 26 MB | 0.70 s | 100 | 14.99 s | 14.70 / 14.96 s | 264 MB | 1590 MB | 0 |
-| shapeline + Varnish | 100000 | 22 MB | 0.79 s | 100 | 1.39 s | 1.33 / 1.38 s | 12 MB | 57 MB | 0 |
-| Electric, tuned, + Varnish | 100000 | 26 MB | 0.71 s | 100 | 1.56 s | 1.26 / 1.53 s | 288 MB | 396 MB | 0 |
-| shapeline | 500000 | 113 MB | 3.62 s | 20 | 20.01 s | 19.83 / 19.99 s | 11 MB | 134 MB | 0 |
-| shapeline, one response (`CHUNK_ROWS` = 10M) | 500000 | 113 MB | 4.45 s | 20 | 24.06 s | 16.51 / 23.90 s | 11 MB | 4216 MB | 0 |
-| Electric, tuned | 500000 | 131 MB | 4.81 s | 20 | 21.30 s | 20.95 / 21.21 s | 286 MB | 886 MB | 0 |
-| shapeline + Varnish | 500000 | 113 MB | 3.70 s | 20 | 3.87 s | 3.87 / 3.87 s | 12 MB | 62 MB | 0 |
-| Electric, tuned, + Varnish | 500000 | 131 MB | 4.44 s | 20 | 2.10 s | 1.56 / 2.09 s | 280 MB | 689 MB | 0 |
+| **shapeline** | 100000 | 22 MB | 0.65 s | 100 | **1.13 s** | 1.06 / 1.12 s | 11 MB | 48 MB | 0 |
+| shapeline, `SNAPSHOT_MAX_MB=0` | 100000 | 22 MB | 0.65 s | 100 | 17.58 s | 17.55 / 17.56 s | 11 MB | 134 MB | 0 |
+| shapeline, one response (`CHUNK_ROWS` = 10M) | 100000 | 22 MB | 0.63 s | 100 | 1.56 s | 1.24 / 1.53 s | 11 MB | 147 MB | 0 |
+| Electric, tuned | 100000 | 26 MB | 0.76 s | 100 | 16.21 s | 15.88 / 16.17 s | 269 MB | 1665 MB | 0 |
+| shapeline + Varnish | 100000 | 22 MB | 0.61 s | 100 | 0.99 s | 0.94 / 0.99 s | 11 MB | 63 MB | 0 |
+| Electric, tuned, + Varnish | 100000 | 26 MB | 0.79 s | 100 | 1.57 s | 1.28 / 1.54 s | 284 MB | 378 MB | 0 |
+| **shapeline** | 500000 | 113 MB | 3.16 s | 20 | **1.05 s** | 1.01 / 1.05 s | 11 MB | 135 MB | 0 |
+| shapeline, `SNAPSHOT_MAX_MB=0` | 500000 | 113 MB | 3.28 s | 20 | 19.41 s | 18.93 / 19.38 s | 11 MB | 130 MB | 0 |
+| shapeline, one response (`CHUNK_ROWS` = 10M) | 500000 | 113 MB | 3.09 s | 20 | 1.81 s | 1.30 / 1.81 s | 11 MB | 792 MB | 0 |
+| Electric, tuned | 500000 | 131 MB | 4.16 s | 20 | 16.66 s | 16.44 / 16.53 s | 292 MB | 873 MB | 0 |
+| shapeline + Varnish | 500000 | 113 MB | 3.20 s | 20 | 1.01 s | 1.00 / 1.00 s | 11 MB | 160 MB | 0 |
+| Electric, tuned, + Varnish | 500000 | 131 MB | 4.16 s | 20 | 2.01 s | 1.40 / 1.93 s | 288 MB | 672 MB | 0 |
 
-- **Parts keep memory flat.** In parts, shapeline peaks at 60–140 MB whatever the shape's size or the number of
-  clients; as one response, the same loads peak at 1 GB and 4.2 GB. Electric keeps each shape's snapshot and
-  peaks at 0.9–1.6 GB.
-- **Without a proxy, many loads at once are CPU-bound.** 100 clients × 22 MB is 2.2 GB of JSON, and every warm
-  shapeline load reads Postgres and encodes its rows again (shapeline used about 2.3 cores). Electric serves
-  warm loads from the snapshot it stored on the cold one, and is about 1.5× faster at 100,000 rows; at 500,000
-  rows they are even.
-- **Behind a proxy, the clients of a shape share the parts.** shapeline + Varnish serves 100 warm loads of
-  100,000 rows in 1.4 s, as fast as Electric + Varnish. At 500,000 rows Electric is faster (2.1 s against
-  3.9 s): its chunks are stored and stay cacheable, while shapeline's parts may be cached for a second only
-  (they are read from a snapshot that moves on), so the warm clients wait for one more read of the table.
+- **The clients of a shape share one read.** The warm clients join the cold client's load: they get its parts
+  from memory, with its handle and offset, and catch up from the shape's log (`/metrics` counted 11 parts read
+  from Postgres and 1100 answered from memory in the 100,000-row run). 100 warm loads of 100,000 rows take 1.1 s
+  instead of 17.6 s, 14× faster than tuned Electric without a proxy (16.2 s) and as fast as either service
+  behind Varnish.
+- **Memory stays low.** What is kept is the encoded parts, once per shape: 22 MB and 113 MB here. shapeline
+  peaks at 48–160 MB against 0.4–1.6 GB for Electric. Kept parts are capped at `SNAPSHOT_MAX_MB` (256 MB by
+  default) over all shapes and dropped after `SNAPSHOT_KEEP_SECONDS` unused; one response (`CHUNK_ROWS` = 10M)
+  still costs a copy per response being sent, hence 792 MB.
+- **Behind a proxy, kept parts stay cacheable.** A kept part never changes, so it is sent with the long cache
+  lifetime of a catch-up response, and Varnish keeps every part, not just the first. shapeline + Varnish loads
+  500,000 rows for 20 clients in 1.0 s, against 3.9 s before (when parts could be cached for a second) and
+  2.0 s for Electric + Varnish.
 
-This run found two bugs in shared first loads, fixed together with it (the `+ Varnish` shapeline rows are
-measured with the fix; the other shapeline rows don't share a load, so the fix doesn't touch them): the service forgot a load's parts once
-one client had read the last one, and a client reading an early part again took the later parts from the
-others. Behind Varnish, clients that shared the first part then got 409 and loaded again (76 times in the
-100,000-row run).
+The 2026-12-22 run (before shared loads, at 597020b) gave shapeline 22.5 s for the 100,000-row warm loads and
+20.0 s for 500,000 rows, close to the `SNAPSHOT_MAX_MB=0` rows above. It also found two bugs in shared first
+loads, fixed with it: the service forgot a load's parts once one client had read the last one, and a client
+reading an early part again took the later parts from the others. Behind Varnish, clients that shared the first
+part then got 409 and loaded again (76 times in the 100,000-row run).
 
 ## Reading the numbers
 
@@ -164,8 +173,8 @@ others. Behind Varnish, clients that shared the first part then got 409 and load
   most of it, and shapeline falls 1.7–2.3 s behind.
 - **Varnish in front of shapeline** doesn't help fan-out on this box: shapeline already answers each shape's
   clients from one log, and Varnish costs CPU that the scenario doesn't have (at 1000 clients and 1000
-  inserts/s it is 0.9 s behind against 32 ms without it). It pays off for first loads of big shapes (above)
-  and in deployments that want a CDN anyway.
+  inserts/s it is 0.9 s behind against 32 ms without it). shapeline shares first loads of a shape itself
+  (above), so a proxy is for deployments that want a CDN anyway.
 - **The on-disk log** (`DATA_DIR`) costs nothing measurable in these scenarios.
 - **Bolide's replicationSync** (2026-12-09) is 20–100× slower at 1000–5000 clients (170 ms and 980 ms under load
   against 8 ms), takes 29 s to serve 5000 first loads (shapeline 2 s) and peaks at 0.5–1 GB. Part of the gap is

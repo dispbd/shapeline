@@ -27,6 +27,11 @@ pub struct Metrics {
     first_load_buckets: [AtomicU64; BUCKETS.len()],
     first_load_count: AtomicU64,
     first_load_micros: AtomicU64,
+    /// Parts of first loads answered from memory (kept for the shape's clients) and read from the database.
+    parts_kept: AtomicU64,
+    parts_read: AtomicU64,
+    /// First loads that joined a shape's shared load.
+    shared_loads: AtomicU64,
 }
 
 impl Metrics {
@@ -43,6 +48,14 @@ impl Metrics {
         }
         self.first_load_count.fetch_add(1, Ordering::Relaxed);
         self.first_load_micros.fetch_add(took.as_micros() as u64, Ordering::Relaxed);
+    }
+
+    pub fn part(&self, kept: bool) {
+        if kept { &self.parts_kept } else { &self.parts_read }.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn shared_load(&self) {
+        self.shared_loads.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Counts a live request while it waits.
@@ -138,6 +151,28 @@ pub async fn handle(State(s): State<Arc<Shapes>>) -> impl IntoResponse {
     let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {count}");
     let _ = writeln!(out, "{name}_sum {}", m.first_load_micros.load(Ordering::Relaxed) as f64 / 1e6);
     let _ = writeln!(out, "{name}_count {count}");
+
+    let name = "shapeline_first_load_parts_total";
+    let _ = writeln!(
+        out,
+        "# HELP {name} Parts of first loads answered, from memory (kept for the shape's next clients) or read from the database.\n# TYPE {name} counter"
+    );
+    let _ = writeln!(out, "{name}{{from=\"memory\"}} {}", m.parts_kept.load(Ordering::Relaxed));
+    let _ = writeln!(out, "{name}{{from=\"database\"}} {}", m.parts_read.load(Ordering::Relaxed));
+    sample(
+        &mut out,
+        "shapeline_first_loads_shared_total",
+        "counter",
+        "First loads that joined the load of another client of the shape instead of reading the database.",
+        m.shared_loads.load(Ordering::Relaxed) as f64,
+    );
+    sample(
+        &mut out,
+        "shapeline_first_load_kept_bytes",
+        "gauge",
+        "Bytes of first load parts kept for the next clients of their shapes (at most SNAPSHOT_MAX_MB).",
+        s.first_loads.bytes() as f64,
+    );
 
     if let Some(rss) = resident_memory() {
         sample(&mut out, "process_resident_memory_bytes", "gauge", "Resident memory size in bytes.", rss as f64);

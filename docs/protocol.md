@@ -49,7 +49,23 @@ clients apply as they would anyway. MongoDB reads every part at the first part's
 snapshot history keeps it (`minSnapshotHistoryWindowInSeconds`, 5 minutes by default).
 
 A shape that reads other tables (`deps`, `$inSelect`) still loads in one response. A part asked for after the
-service restarted, or more than 5 minutes after the one before, gets `409` and the client loads again.
+service restarted, or after its load was dropped (see below), gets `409` and the client loads again.
+
+### Shared first loads
+
+The parts of a first load are kept in memory, so the clients that load the same shape after it don't read the
+database again. A client asking for `offset=-1` joins the shape's latest load when it started less than
+`SNAPSHOT_KEEP_SECONDS` (60) ago and the changes since its offset are still kept: it gets the same handle, the
+same parts and the same offset to follow from, and the changes made since come from the shape's log, as they do
+for a client that took that long to load. A truncate (or anything else that makes the shape's clients load
+again) starts a new load.
+
+Kept parts never change, so a part after the first is sent with the cache lifetime of catch-up responses and a
+caching proxy keeps it; the answer to `offset=-1` keeps the short first-load lifetime, since the next one may
+be a new load. All kept parts together take at most `SNAPSHOT_MAX_MB` (256): to make room, the loads used
+longest ago are dropped (a client still reading one gets `409` and loads again), and a load bigger than the
+budget on its own keeps what it has and reads its later parts for each request. A load nobody asked for in
+`SNAPSHOT_KEEP_SECONDS` is dropped. `SNAPSHOT_MAX_MB=0` turns sharing off.
 
 ### `offset=now`
 
