@@ -42,8 +42,9 @@ shapes, time from a commit until every client of its shape has the row.
 | **shapeline** (MongoDB, `$inSelect` rule) | 1000 | 1000 | **4.1 / 7.3 ms** | 93 MB |
 | MongoDB `$lookup` for the same rule | 1000 | 608 | 7.0 / 8.6 s (121 missed) | 2.4 GB |
 
-First loads of a 100,000-row shape by 100 clients at once: shapeline peaks at 140 MB (Electric 1.6 GB), and
-behind Varnish both serve all 100 in about 1.5 s. Measured on 2026-12-22 at 597020b, memory only (with
+First loads of a 100,000-row shape by 100 clients at once: the clients of a shape share one read, so shapeline
+serves all 100 in 1.1 s at a peak of 48 MB, against 16 s and 1.6 GB for tuned Electric without a proxy (1.6 s
+behind Varnish; measured 2026-12-23). The fan-out table was measured on 2026-12-22 at 597020b, memory only (with
 `DATA_DIR` the numbers are the same); the shapeline range is four runs, and the `$lookup` row is from 2026-12-09.
 
 Electric was tuned by its documented settings, not by its authors, and everything ran on one shared VM; the
@@ -99,6 +100,8 @@ filter in JSON. See [docs/mongodb.md](docs/mongodb.md).
 | `QUERY_TIMEOUT_MS` | `60000` | The longest a first load or an evaluation of a condition in the database may take |
 | `SUBQUERIES` | `index` | MongoDB only: how `$inSelect` rules are followed, `index` or `lookup` ([docs/mongodb.md](docs/mongodb.md)) |
 | `CHUNK_ROWS` | `10000` | The most rows in one response of a first load; a bigger shape comes in parts |
+| `SNAPSHOT_MAX_MB` | `256` | Memory for the parts of first loads kept for the next clients of their shapes; `0` turns sharing off ([protocol.md](docs/protocol.md#shared-first-loads)) |
+| `SNAPSHOT_KEEP_SECONDS` | `60` | For how long new clients of a shape join its last first load |
 | `SSE_TIMEOUT_MS` | `60000` | How long a live SSE response (`live_sse=true`) stays open before the client reconnects |
 
 `GET /v1/health` answers `{"status":"active"}` once the service has caught up with the database, 503 before.
@@ -132,8 +135,8 @@ The benchmarks say yes for fan-out, write rate and memory. What it doesn't do ye
 - One instance per slot; no cluster.
 - A composite-type column comes out as its text form in changes (`(1,x)`), though `to_jsonb` gives an object in
   first loads.
-- Every first load reads the database again: without a proxy, many clients loading one big shape at once cost
-  a read and an encoding each (Electric keeps the snapshot; see the benchmark).
+- A shape that reads other tables (`deps`, `$inSelect`) loads in one response, read for each client: only shapes
+  without them share their first loads.
 - No compaction, no subset snapshots (`subset__*`). Responses carry cache headers like Electric's, so a CDN or
   Varnish can collapse requests.
 

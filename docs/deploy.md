@@ -82,6 +82,7 @@ condition from the signed-in user (see the [trust model](protocol.md#trust-model
 | `shapeline_shapes`, `shapeline_live_requests` | Shapes kept (asked for in the last 5 minutes), live requests waiting now. |
 | `shapeline_requests_total{kind,status}` | Shape requests answered, by kind (`first_load`, `catch_up`, `live`) and status. Many `409`s mean clients fall behind what is kept; `503`s, a database that can't answer. |
 | `shapeline_first_load_duration_seconds` | Histogram of first loads. |
+| `shapeline_first_load_parts_total{from}`, `shapeline_first_loads_shared_total`, `shapeline_first_load_kept_bytes` | Parts of first loads answered from memory or read from the database; first loads that joined another client's; bytes kept (at most `SNAPSHOT_MAX_MB`). |
 | `process_resident_memory_bytes` | Memory (Linux). |
 
 Alerts worth having: `shapeline_ready == 0` for a few minutes, `shapeline_replication_lag_bytes` growing,

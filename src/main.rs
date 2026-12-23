@@ -5,6 +5,7 @@ mod disk;
 mod engine;
 mod metrics;
 mod mongo;
+mod parts;
 mod pgoutput;
 mod postgres;
 mod predicate;
@@ -55,6 +56,11 @@ pub struct Config {
     pub disk_max_bytes: u64,
     /// The most rows in one response of a first load; a bigger shape comes in parts.
     pub chunk_rows: usize,
+    /// First loads in parts are kept in memory, up to this many bytes, so the next clients of the shape share
+    /// them instead of reading the database again; 0 turns this off.
+    pub snapshot_max_bytes: usize,
+    /// For how long after a shared load started new clients of the shape join it (and catch up from its offset).
+    pub snapshot_keep: Duration,
     /// How long a live SSE response stays open before the client reconnects.
     pub sse_timeout: Duration,
 }
@@ -126,6 +132,8 @@ impl Config {
             disk_keep: Duration::from_secs(env("DISK_KEEP_SECONDS", 7 * 24 * 3600)?),
             disk_max_bytes: env::<u64>("DISK_MAX_MB", 4096)? << 20,
             chunk_rows: env("CHUNK_ROWS", 10_000)?,
+            snapshot_max_bytes: env::<usize>("SNAPSHOT_MAX_MB", 256)? << 20,
+            snapshot_keep: Duration::from_secs(env("SNAPSHOT_KEEP_SECONDS", 60)?),
             sse_timeout: Duration::from_millis(env("SSE_TIMEOUT_MS", 60_000)?),
         };
         anyhow::ensure!(cfg.chunk_rows > 0, "CHUNK_ROWS must be at least 1");

@@ -68,6 +68,7 @@ Three ideas carry the design:
 | [`predicate.rs`](../src/predicate.rs) | Compiles the safe part of a SQL `where` (`and`, `or`, `not`, comparisons, `in`, `is null`) to a Rust matcher. A test runs thousands of random conditions on random rows both here and in Postgres and requires the same answer (collations, NaN, float4, literals Postgres reads its own way). |
 | [`mongo/mod.rs`](../src/mongo/mod.rs), [`mongo/filter.rs`](../src/mongo/filter.rs), [`mongo/index.rs`](../src/mongo/index.rs) | MongoDB source: one change stream with resume tokens, snapshot first loads at a cluster time, an MQL matcher, and `$inSelect` rules kept in a Rust index. |
 | [`shape.rs`](../src/shape.rs) | The protocol and the shape logs: request parsing, first loads (in parts), live long polls and SSE, cache headers, moving rows in and out when a dependency changes. |
+| [`parts.rs`](../src/parts.rs) | First loads in parts, and the parts kept so that the next clients of a shape share them, within a memory budget. |
 | [`route.rs`](../src/route.rs) | The router: wakes a shape only for the changes whose value it wants, so thousands of per-user shapes on one busy table don't each look at every change. |
 | [`bench/`](../bench) | A load generator for anything that speaks the shape protocol, used for the [benchmarks](benchmark.md). |
 
@@ -142,6 +143,11 @@ A shape bigger than `CHUNK_ROWS` loads in parts, one response each, in primary k
 in a new snapshot and gives the client the earliest part's offset, so the changes made during the load still
 reach it (some twice); MongoDB reads every part at the first one's cluster time. See
 [protocol.md](protocol.md#first-loads-in-parts).
+
+The parts are kept (up to `SNAPSHOT_MAX_MB`), and the clients that load the same shape in the next minute join
+the load: same parts, same offset, and the changes since from the shape's log. A thousand clients opening the
+same big shape cost one read of the database, not a thousand. See
+[protocol.md](protocol.md#shared-first-loads).
 
 ## Rules that read other tables
 

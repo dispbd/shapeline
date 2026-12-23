@@ -396,6 +396,99 @@ async fn first_loads_come_in_parts() {
     assert_eq!(bob.titles(), titles_in_db(&db, "bob").await);
 }
 
+/// A counter or gauge from `/metrics`.
+async fn metric(svc: &Service, line: &str) -> f64 {
+    let text = reqwest::get(format!("{}/metrics", svc.url)).await.unwrap().text().await.unwrap();
+    text.lines()
+        .find_map(|l| l.strip_prefix(line)?.strip_prefix(' ')?.parse().ok())
+        .unwrap_or_else(|| panic!("{line:?} not in\n{text}"))
+}
+
+#[tokio::test]
+async fn clients_of_a_shape_share_a_first_load() {
+    if pg_url().is_none() {
+        return;
+    }
+    let db = fresh_db(
+        "sl_pg_shared",
+        "create table todos (id int primary key, owner text, title text);
+         insert into todos select i, 'ann', 't' || lpad(i::text, 2, '0') from generate_series(1, 10) i;",
+    )
+    .await;
+    let svc = start_with("sl_pg_shared", 3312, &[("CHUNK_ROWS", "4")]).await;
+    let query = [("table", "todos"), ("where", r#""owner" = $1"#), ("params[1]", "ann")];
+    let from_db = r#"shapeline_first_load_parts_total{from="database"}"#;
+    let from_memory = r#"shapeline_first_load_parts_total{from="memory"}"#;
+
+    // The first client reads the three parts from the database.
+    let mut a = Shape::new(&svc, &query);
+    while !a.up_to_date {
+        a.poll(false).await;
+        assert!(a.responses < 10, "the parts never end");
+    }
+    assert_eq!((metric(&svc, from_db).await, metric(&svc, from_memory).await), (3.0, 0.0));
+
+    // The rows change; the next client gets the same parts from memory, with the same handle, and the changes
+    // since from the shape's log.
+    db.batch_execute(
+        "update todos set title = 'changed' where id = 2;
+         insert into todos values (11, 'ann', 'new');
+         delete from todos where id = 9;",
+    )
+    .await
+    .unwrap();
+    let mut b = Shape::new(&svc, &query);
+    b.poll(false).await;
+    assert_eq!(b.handle, a.handle);
+    assert!(b.titles().contains(&"t02".to_owned()), "part 0 as it was read: {:?}", b.titles());
+    while !b.up_to_date {
+        b.poll(false).await;
+        assert!(b.responses < 10, "the parts never end");
+    }
+    assert_eq!((metric(&svc, from_db).await, metric(&svc, from_memory).await), (3.0, 3.0));
+    assert_eq!(metric(&svc, "shapeline_first_loads_shared_total").await, 1.0);
+    assert!(metric(&svc, "shapeline_first_load_kept_bytes").await > 0.0);
+    let want = titles_in_db(&db, "ann").await;
+    for c in [&mut a, &mut b] {
+        c.until("the changes after the shared load", |s| s.titles() == want).await;
+        assert_eq!(c.refetches, 0);
+    }
+
+    // A truncate makes the shape's clients load again: they don't join the load from before it.
+    db.batch_execute("truncate todos; insert into todos values (1, 'ann', 'after')").await.unwrap();
+    a.until("load again after a truncate", |s| s.titles() == ["after"]).await;
+    assert_eq!(a.refetches, 1);
+    assert_ne!(a.handle, b.handle);
+    b.until("load again after a truncate", |s| s.titles() == ["after"]).await;
+    assert_eq!(b.refetches, 1);
+}
+
+#[tokio::test]
+async fn first_loads_without_kept_parts() {
+    if pg_url().is_none() {
+        return;
+    }
+    fresh_db(
+        "sl_pg_unshared",
+        "create table todos (id int primary key, owner text, title text);
+         insert into todos select i, 'ann', 't' || i from generate_series(1, 10) i;",
+    )
+    .await;
+    let svc = start_with("sl_pg_unshared", 3313, &[("CHUNK_ROWS", "4"), ("SNAPSHOT_MAX_MB", "0")]).await;
+    let query = [("table", "todos"), ("where", r#""owner" = $1"#), ("params[1]", "ann")];
+    let (mut a, mut b) = (Shape::new(&svc, &query), Shape::new(&svc, &query));
+    for c in [&mut a, &mut b] {
+        while !c.up_to_date {
+            c.poll(false).await;
+            assert!(c.responses < 10, "the parts never end");
+        }
+        assert_eq!(c.rows.len(), 10);
+    }
+    assert_ne!(a.handle, b.handle);
+    assert_eq!(metric(&svc, r#"shapeline_first_load_parts_total{from="database"}"#).await, 6.0);
+    assert_eq!(metric(&svc, "shapeline_first_load_kept_bytes").await, 0.0);
+}
+
 #[tokio::test]
 async fn offset_now_skips_the_rows() {
     if pg_url().is_none() {

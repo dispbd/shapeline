@@ -100,28 +100,21 @@ pub struct Shapes {
     loads: AtomicU64,
     router: Arc<crate::route::Router>,
     pub metrics: crate::metrics::Metrics,
-    /// First loads that come in parts, by handle.
-    parts: Mutex<HashMap<String, Parts>>,
-}
-
-/// A first load in parts: where each part starts (as the source reads it back), with the smallest position of
-/// the parts before it. A client asks for part `k` with the offset `0_k`; asking again for a part it already got
-/// (a retry) reads it again.
-struct Parts {
-    starts: Vec<(Option<String>, Option<Pos>)>,
-    used: Instant,
+    /// First loads that come in parts, and the parts kept for the next clients of their shapes.
+    pub first_loads: crate::parts::Loads,
 }
 
 impl Shapes {
     pub fn new(engine: Arc<Engine>) -> Arc<Self> {
+        let first_loads = crate::parts::Loads::new(engine.cfg.snapshot_max_bytes, engine.cfg.snapshot_keep);
         Arc::new(Shapes {
             engine,
+            first_loads,
             logs: Default::default(),
             evaluations: Default::default(),
             router: Default::default(),
             predicates: Default::default(),
             loads: AtomicU64::new(0),
-            parts: Default::default(),
             metrics: Default::default(),
         })
     }
@@ -354,8 +347,21 @@ async fn serve(s: &Arc<Shapes>, q: &[(String, String)]) -> Result<Response> {
     // A shape that reads no other table loads in parts of `chunk_rows` rows: each is a response, and the offset
     // `0_k` asks for part k. (Changes have positions past 0.) The last part says up to date, with the position
     // the client follows the shape from.
+    let first = req.offset == "-1";
     let part = match parse_offset(&req.offset) {
-        _ if req.offset == "-1" && deps.is_empty() && source.chunks() => Some((fresh(), 0usize)),
+        _ if first && deps.is_empty() && source.chunks() => {
+            // The shape's shared load, while its parts are kept and the changes since are still kept too.
+            let oids: Vec<u32> = std::iter::once(table.id).collect();
+            let (handle, joined) = s.first_loads.begin(&base, fresh(), |pos| {
+                pos.is_none_or(|pos| {
+                    oids.iter().all(|&o| engine.floor(o) <= pos) && s.logs.lock().get(&base).is_none_or(|l| l.data.read().refetch.is_none_or(|r| r <= pos))
+                })
+            });
+            if joined {
+                s.metrics.shared_load();
+            }
+            Some((handle, 0usize))
+        }
         Some((0, k)) if k > 0 => match &req.handle {
             Some(h) if h.starts_with(&format!("{base}-")) => Some((h.clone(), k as usize)),
             _ => return Ok(refetch()),
@@ -363,21 +369,21 @@ async fn serve(s: &Arc<Shapes>, q: &[(String, String)]) -> Result<Response> {
         _ => None,
     };
     if let Some((handle, k)) = part {
-        let (after, before) = if k == 0 {
-            (None, None)
-        } else {
-            match s.parts.lock().get_mut(&handle) {
-                Some(p) if k < p.starts.len() => {
-                    p.used = Instant::now();
-                    p.starts[k].clone()
-                }
-                _ => return Ok(refetch()),
+        // A kept part never changes; the answer to `offset=-1` is the shape's load for the next second only.
+        let cache = |kept: bool| if kept && !first { CATCH_UP } else { FIRST_LOAD };
+        let (after, before, _guard) = match s.first_loads.next(&handle, k).await {
+            crate::parts::Next::Kept(p) => {
+                s.metrics.part(true);
+                return Ok(reply_part(&handle, &p, cache(true)));
             }
+            crate::parts::Next::Read { after, before, guard } => (after, before, guard),
+            crate::parts::Next::Gone => return Ok(refetch()),
         };
         tracing::debug!(table = %req.table, part = k, "first load");
+        s.metrics.part(false);
         let limit = engine.cfg.chunk_rows;
         let Some(chunk) = source.load_chunk(engine, &table, &cond, after.as_deref(), limit).await? else {
-            s.parts.lock().remove(&handle);
+            s.first_loads.forget(&handle);
             return Ok(refetch());
         };
         let pos = before.map_or(chunk.pos, |b| b.min(chunk.pos));
@@ -389,40 +395,34 @@ async fn serve(s: &Arc<Shapes>, q: &[(String, String)]) -> Result<Response> {
             }
             serde_json::to_writer(&mut body, &message(&key_prefix, pk, "insert", project(row, columns), None))?;
         }
-        let mut headers = vec![("electric-schema", "{}".to_owned())];
-        match chunk.next {
-            Some(next) => {
-                let mut parts = s.parts.lock();
-                let p = parts.entry(handle.clone()).or_insert_with(|| Parts {
-                    starts: vec![(None, None)],
-                    used: Instant::now(),
-                });
-                // Clients that share a handle through a cache read the parts at their own pace: a part read again
-                // that ends where it did before leaves the later parts as they are. One that ends elsewhere (rows
-                // changed) starts them again, and a client further on loads the shape again.
-                if p.starts.get(k + 1).and_then(|s| s.0.as_ref()) != Some(&next) {
-                    p.starts.truncate(k + 1);
-                    p.starts.push((Some(next), Some(pos)));
-                }
-                headers.push(("electric-offset", offset_of((0, k as u32 + 1))));
+        let last = chunk.next.is_none();
+        let offset = if last {
+            if body.len() > 1 {
+                body.push(b',');
             }
-            None => {
-                // The parts stay until the sweep drops them: behind a caching proxy, clients that shared the first
-                // part ask for the later ones after this client has finished.
-                if body.len() > 1 {
-                    body.push(b',');
-                }
-                body.extend_from_slice(br#"{"headers":{"control":"up-to-date"}}"#);
-                headers.push(("electric-offset", offset_of(pos)));
-                headers.push(("electric-up-to-date", String::new()));
-            }
-        }
+            body.extend_from_slice(br#"{"headers":{"control":"up-to-date"}}"#);
+            offset_of(pos)
+        } else {
+            offset_of((0, k as u32 + 1))
+        };
         body.push(b']');
-        return Ok(reply_bytes(&handle, body, &headers, FIRST_LOAD));
+        // The parts stay until the sweep drops them: behind a caching proxy, clients that shared the first part
+        // ask for the later ones after this client has finished.
+        let p = crate::parts::Part {
+            body: body.into(),
+            offset,
+            last,
+            pos,
+        };
+        let mut res = reply_part(&handle, &p, FIRST_LOAD);
+        if s.first_loads.read(&handle, k, chunk.next, p) && !first {
+            res.headers_mut().insert("cache-control", HeaderValue::from_static(CATCH_UP));
+        }
+        return Ok(res);
     }
 
     // ---- first load ----
-    if req.offset == "-1" {
+    if first {
         tracing::debug!(table = %req.table, "first load");
         let (rows, pos, snapshot) = source.first_load(engine, &table, &cond, &deps).await?;
         // A rule that reads other tables starts its log here when it has none, with the rows this client got:
@@ -941,7 +941,16 @@ impl ShapeLog {
     }
 }
 
-fn reply_bytes(handle: &str, body: Vec<u8>, headers: &[(&'static str, String)], cache: &'static str) -> Response {
+/// A part of a first load, as read or as kept.
+fn reply_part(handle: &str, p: &crate::parts::Part, cache: &'static str) -> Response {
+    let mut headers = vec![("electric-schema", "{}".to_owned()), ("electric-offset", p.offset.clone())];
+    if p.last {
+        headers.push(("electric-up-to-date", String::new()));
+    }
+    reply_bytes(handle, p.body.clone(), &headers, cache)
+}
+
+fn reply_bytes(handle: &str, body: impl Into<axum::body::Body>, headers: &[(&'static str, String)], cache: &'static str) -> Response {
     let mut h = HeaderMap::new();
     h.insert("content-type", HeaderValue::from_static("application/json"));
     h.insert("cache-control", HeaderValue::from_static(cache));
@@ -951,7 +960,7 @@ fn reply_bytes(handle: &str, body: Vec<u8>, headers: &[(&'static str, String)], 
             h.insert(HeaderName::from_static(k), v);
         }
     }
-    (StatusCode::OK, h, body).into_response()
+    (StatusCode::OK, h, body.into()).into_response()
 }
 
 /// How often a quiet SSE response sends a comment, so proxies keep the connection.
@@ -1079,7 +1088,7 @@ pub async fn sweep(s: Arc<Shapes>) {
                 .map(|(t, w)| (t.id, t.layout, w.clone()))
                 .collect()
         };
-        s.parts.lock().retain(|_, p| p.used.elapsed() < Duration::from_secs(300));
+        s.first_loads.sweep();
         // Compiled conditions carry their params (one per user, often): keep only those of the shapes kept.
         s.predicates.lock().retain(|k, _| used.contains(k));
     }
