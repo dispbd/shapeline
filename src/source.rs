@@ -120,7 +120,7 @@ pub trait Source: Send + Sync + 'static {
     /// The rows of `table` that match `cond` now, and the snapshot they were read in (see `seen_by`); `None`
     /// where the source can't say. Rules that read other tables use it to send the rows a change of those
     /// tables moved in or out of the shape, instead of making clients load it again.
-    fn rows_now<'a>(&'a self, _table: &'a Tracked, _cond: &'a str) -> BoxFuture<'a, Result<Option<Read>>> {
+    fn rows_now<'a>(&'a self, _engine: &'a Engine, _table: &'a Tracked, _cond: &'a str) -> BoxFuture<'a, Result<Option<Read>>> {
         Box::pin(async { Ok(None) })
     }
 

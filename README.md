@@ -130,7 +130,6 @@ The benchmarks say yes for fan-out, write rate and memory. What it doesn't do ye
 - Without `DATA_DIR`, the change log is in memory: a restart replays what is kept from the slot, and a client
   further behind than `KEEP_SECONDS` loads its shapes again.
 - One instance per slot; no cluster.
-- A table's columns are read once; restart after changing a synced table's columns.
 - A composite-type column comes out as its text form in changes (`(1,x)`), though `to_jsonb` gives an object in
   first loads.
 - Every first load reads the database again: without a proxy, many clients loading one big shape at once cost

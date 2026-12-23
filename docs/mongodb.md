@@ -51,8 +51,11 @@ reads the rows of that value from MongoDB as of that change and sends them as in
 doesn't load the shape again. A router wakes a shape only for changes whose `list` is one of its values, so
 thousands of per-user shapes on one busy collection don't each look at every change.
 
-`SUBQUERIES=lookup` keeps nothing: each batch of changes is evaluated by MongoDB (`$documents` and `$lookup`
-into `members`), and a change of a `members` document the rule reads makes the shape's clients load it again.
+`SUBQUERIES=lookup` keeps no values: each batch of changes is evaluated by MongoDB (`$documents` and `$lookup`
+into `members`). The shape keeps the keys of its rows instead, read at a cluster time; when a `members`
+document the rule reads changes after that time, the service reads the shape's rows again (once for all its
+clients) and sends the difference as inserts and deletes. Clients don't load the shape again here either, but
+each such change costs a read of the whole shape. Rules the index can't follow (see Limits) work the same way.
 
 ## Benchmark: index against `$lookup`
 
@@ -87,9 +90,10 @@ the figure is mostly the wait, at 5000 users (75,000 documents) it is the ingest
 What it shows:
 
 - **The index wins by one to three orders of magnitude.** With 100 clients `$lookup` still works (50–120 ms,
-  every join a reload); from 1000 clients it can't keep up: one `$documents` + `$lookup` aggregation per shape
-  per batch, each holding the batch, costs gigabytes and seconds. The index serves 1000 clients in 4 ms and
-  5000 in 4.5 ms (p50), and a join reaches the client in 30–210 ms without a reload.
+  every join a reload when this was measured; now a join reads the shape once instead); from 1000 clients it
+  can't keep up: one `$documents` + `$lookup` aggregation per shape per batch, each holding the batch, costs
+  gigabytes and seconds. The index serves 1000 clients in 4 ms and 5000 in 4.5 ms (p50), and a join reaches the
+  client in 30–210 ms without a reload.
 - **Far fewer MongoDB operations.** With the index MongoDB is asked only for first loads and for the rows a
   join moves in. The 1.64 ops per todo at 5000 clients are mostly the index loads of the last clients to go
   live, which overlap the start of the todo phase; they are also what the 5000-client p95 of 354 ms is (the
@@ -105,7 +109,8 @@ collection and the change stream fell seconds behind).
 ## Limits
 
 - `$inSelect` is one level deep (a subquery's own `where` can't use `$inSelect`), and the index needs the
-  subquery's filter to be one the service can evaluate; otherwise the rule falls back to `$lookup`.
+  subquery's filter to be one the service can evaluate; otherwise the rule falls back to `$lookup`, and moves
+  rows by reading the shape again.
 - Routing applies when the rule requires the field (`$inSelect` at the top level or in a top-level `$and`);
   rules like `{$or: [{owner: "$1"}, {list: {$inSelect: …}}]}` work, but their shapes look at every change.
 - Each shape's index reads the subquery once more when its first client goes live (the first load already read

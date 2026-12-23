@@ -2,6 +2,7 @@
 //! a repeatable-read snapshot, and conditions that the service can't evaluate run by Postgres.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,6 +32,55 @@ pub struct Postgres {
     system_id: RwLock<String>,
     /// How the values of each column type of a tracked table become JSON, by the type's oid (see `Ty`).
     types: RwLock<HashMap<u32, Ty>>,
+    /// The columns (name and type oid) of each relation as its last relation message in the WAL described them,
+    /// kept across reconnects: a message that differs is a change of the table's columns.
+    relations: RwLock<HashMap<u32, Vec<(String, u32)>>>,
+    /// The layout (see `Tracked::layout`) each tracked table had when it was last described.
+    layouts: RwLock<HashMap<u32, u64>>,
+}
+
+/// A column of a table, as `COLUMNS` reads it from the catalog.
+pub struct Column {
+    pub name: String,
+    pub pk: bool,
+    /// The column's type (a domain, say), as relation messages give it.
+    pub type_oid: u32,
+    pub ty: Ty,
+    /// False under a nondeterministic collation, where equal text may differ in bytes.
+    pub deterministic: bool,
+}
+
+/// Each column of a table (`$1`): its type, a domain's base type, an array's element (base) type and delimiter,
+/// and whether its collation is deterministic.
+pub const COLUMNS: &str = "select a.attname::text, coalesce(a.attnum = any(i.indkey), false), a.atttypid::int8, bt.oid::int8,
+       coalesce(et.oid, 0)::int8, coalesce(e.typdelim, ',')::text, coalesce(co.collisdeterministic, true)
+     from pg_attribute a
+     left join pg_index i on i.indrelid = a.attrelid and i.indisprimary
+     join pg_type t on t.oid = a.atttypid
+     join pg_type bt on bt.oid = case when t.typtype = 'd' then t.typbasetype else t.oid end
+     left join pg_type e on e.oid = bt.typelem and bt.typcategory = 'A'
+     left join pg_type et on et.oid = case when e.typtype = 'd' then e.typbasetype else e.oid end
+     left join pg_collation co on co.oid = a.attcollation
+     where a.attrelid = $1::int8::oid and a.attnum > 0 and not a.attisdropped order by a.attnum";
+
+/// The rows of `COLUMNS`.
+pub fn columns_of(rows: &[tokio_postgres::Row]) -> Vec<Column> {
+    rows.iter()
+        .map(|r| {
+            let elem = r.get::<_, i64>(4) as u32;
+            let delim = r.get::<_, String>(5).bytes().next().unwrap_or(b',');
+            Column {
+                name: r.get(0),
+                pk: r.get(1),
+                type_oid: r.get::<_, i64>(2) as u32,
+                ty: Ty {
+                    base: r.get::<_, i64>(3) as u32,
+                    elem: (elem != 0).then_some((elem, delim)),
+                },
+                deterministic: r.get(6),
+            }
+        })
+        .collect()
 }
 
 /// A column type as `to_jsonb` sees it: a domain is its base type, an array has an element type.
@@ -66,7 +116,45 @@ impl Postgres {
             pool,
             system_id: Default::default(),
             types: Default::default(),
+            relations: Default::default(),
+            layouts: Default::default(),
         }))
+    }
+
+    /// The columns of table `oid` and their layout, recording how their values become JSON.
+    async fn describe(&self, db: &tokio_postgres::Client, oid: u32) -> Result<(Vec<Column>, u64)> {
+        let cols = columns_of(&db.query(COLUMNS, &[&(oid as i64)]).await?);
+        let mut known = self.types.write();
+        for c in &cols {
+            known.insert(c.type_oid, c.ty);
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for c in &cols {
+            (&c.name, c.type_oid, c.deterministic).hash(&mut h);
+        }
+        let layout = h.finish();
+        self.layouts.write().insert(oid, layout);
+        Ok((cols, layout))
+    }
+
+    /// Whether the columns of the tracked table `id` changed, on a relation message of it. The server sends one
+    /// before the table's first change in a session and after anything that may have changed the table (an
+    /// `alter table`, but also a vacuum): a message that describes other columns than the last one did, or a
+    /// table whose catalog says otherwise than when it was described (a collation, which the message doesn't
+    /// carry), changed. The table is described again (so its values become JSON by their new types).
+    async fn columns_changed(&self, id: u32, r: &Relation) -> bool {
+        let now: Vec<(String, u32)> = r.columns.iter().map(|c| (c.name.clone(), c.type_oid)).collect();
+        let before = self.relations.write().insert(id, now.clone());
+        let differs = before.is_some_and(|b| b != now);
+        let known = self.layouts.read().get(&id).copied();
+        let described = async { self.describe(&*self.pool.get().await?, id).await };
+        match described.await {
+            Ok((_, layout)) => differs || known.is_some_and(|k| k != layout),
+            Err(e) => {
+                tracing::warn!("can't describe relation {id} again ({e:#}); its next request will");
+                differs
+            }
+        }
     }
 
     async fn stream(self: Arc<Self>, engine: Arc<Engine>) -> Result<()> {
@@ -162,6 +250,13 @@ impl Postgres {
                             // broken stream, which the engine reconnects instead of guessing.
                             let msg = pgoutput::decode(&data, &relations)?;
                             if let Message::Relation(id, r) = msg {
+                                if engine.tracks(id) && self.columns_changed(id, &r).await {
+                                    // A column was added, dropped, renamed or retyped: the next request tracks
+                                    // the table anew, and its shapes load again from here, as after a truncate.
+                                    tracing::info!(relation = id, "the columns of a table changed: its shapes load again");
+                                    engine.forget(id);
+                                    changes.push((id, Change::new(at(changes.len()), *xid, Op::Truncate, None, None)));
+                                }
                                 relations.insert(id, r);
                                 continue;
                             }
@@ -283,37 +378,12 @@ impl Source for Postgres {
             if identity != "f" || !ok {
                 bail!("{name} is not ready for replication: run `alter table {sql_name} replica identity full; alter publication {} add table {sql_name};`, or set INSTALL=true", ident(&self.cfg.publication));
             }
-            let cols = db
-                .query(
-                    // Each column's type, a domain's base type, and an array's element (base) type and delimiter.
-                    "select a.attname::text, coalesce(a.attnum = any(i.indkey), false), a.atttypid::int8, bt.oid::int8,
-                       coalesce(et.oid, 0)::int8, coalesce(e.typdelim, ',')::text
-                     from pg_attribute a
-                     left join pg_index i on i.indrelid = a.attrelid and i.indisprimary
-                     join pg_type t on t.oid = a.atttypid
-                     join pg_type bt on bt.oid = case when t.typtype = 'd' then t.typbasetype else t.oid end
-                     left join pg_type e on e.oid = bt.typelem and bt.typcategory = 'A'
-                     left join pg_type et on et.oid = case when e.typtype = 'd' then e.typbasetype else e.oid end
-                     where a.attrelid = $1::int8::oid and a.attnum > 0 and not a.attisdropped order by a.attnum",
-                    &[&(oid as i64)],
-                )
-                .await?;
-            let columns: Vec<String> = cols.iter().map(|r| r.get(0)).collect();
-            let pk: Vec<String> = cols.iter().filter(|r| r.get::<_, bool>(1)).map(|r| r.get(0)).collect();
-            // Conditions compare by the base type: a domain over integer is an integer.
-            let types = cols.iter().map(|r| (r.get::<_, String>(0), r.get::<_, i64>(3) as u32)).collect();
-            {
-                let mut known = self.types.write();
-                for r in &cols {
-                    let elem = r.get::<_, i64>(4) as u32;
-                    let delim = r.get::<_, String>(5).bytes().next().unwrap_or(b',');
-                    let ty = Ty {
-                        base: r.get::<_, i64>(3) as u32,
-                        elem: (elem != 0).then_some((elem, delim)),
-                    };
-                    known.insert(r.get::<_, i64>(2) as u32, ty);
-                }
-            }
+            let (cols, layout) = self.describe(&db, oid).await?;
+            let columns: Vec<String> = cols.iter().map(|c| c.name.clone()).collect();
+            let pk: Vec<String> = cols.iter().filter(|c| c.pk).map(|c| c.name.clone()).collect();
+            // Conditions compare by the base type: a domain over integer is an integer. Equality under a
+            // nondeterministic collation (case-insensitive, say) is Postgres's to decide: no type for those.
+            let types = cols.iter().map(|c| (c.name.clone(), if c.deterministic { c.ty.base } else { 0 })).collect();
             if pk.is_empty() {
                 bail!("{name} has no primary key; shapes need one to identify rows");
             }
@@ -324,6 +394,7 @@ impl Source for Postgres {
                 columns,
                 pk,
                 types,
+                layout,
             })
         }
         .boxed()
@@ -403,7 +474,7 @@ impl Source for Postgres {
         .boxed()
     }
 
-    fn rows_now<'a>(&'a self, table: &'a Tracked, cond: &'a str) -> BoxFuture<'a, Result<Option<Read>>> {
+    fn rows_now<'a>(&'a self, _engine: &'a Engine, table: &'a Tracked, cond: &'a str) -> BoxFuture<'a, Result<Option<Read>>> {
         async move {
             let (rows, snapshot) = self.select(table, cond, None).await?;
             Ok(Some((rows, snapshot)))

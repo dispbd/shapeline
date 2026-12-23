@@ -65,7 +65,7 @@ Three ideas carry the design:
 | [`engine.rs`](../src/engine.rs) | The change log: recent changes per table, the head position, readiness, pruning by age and count, reconnects. |
 | [`disk.rs`](../src/disk.rs) | The change log on disk (`DATA_DIR`): segment files with checksummed records, recovery after a crash, retention. |
 | [`postgres.rs`](../src/postgres.rs), [`pgoutput.rs`](../src/pgoutput.rs), [`sql.rs`](../src/sql.rs), [`tls.rs`](../src/tls.rs) | Postgres source: logical replication through one slot, a `pgoutput` decoder, first loads in a repeatable-read snapshot, values converted the way `to_jsonb` does; TLS for both connections by `sslmode`, as libpq reads it. |
-| [`predicate.rs`](../src/predicate.rs) | Compiles the safe part of a SQL `where` (`and`, `or`, `not`, comparisons, `in`, `is null`) to a Rust matcher. |
+| [`predicate.rs`](../src/predicate.rs) | Compiles the safe part of a SQL `where` (`and`, `or`, `not`, comparisons, `in`, `is null`) to a Rust matcher. A test runs thousands of random conditions on random rows both here and in Postgres and requires the same answer (collations, NaN, float4, literals Postgres reads its own way). |
 | [`mongo/mod.rs`](../src/mongo/mod.rs), [`mongo/filter.rs`](../src/mongo/filter.rs), [`mongo/index.rs`](../src/mongo/index.rs) | MongoDB source: one change stream with resume tokens, snapshot first loads at a cluster time, an MQL matcher, and `$inSelect` rules kept in a Rust index. |
 | [`shape.rs`](../src/shape.rs) | The protocol and the shape logs: request parsing, first loads (in parts), live long polls and SSE, cache headers, moving rows in and out when a dependency changes. |
 | [`route.rs`](../src/route.rs) | The router: wakes a shape only for the changes whose value it wants, so thousands of per-user shapes on one busy table don't each look at every change. |
@@ -186,6 +186,12 @@ with no round trip and the router wakes only the shapes whose lists it touches. 
   their requests into one.
 - **Cleanup.** A sweep drops the logs of shapes nobody asked for in five minutes, and the compiled conditions
   that only they used.
+- **Column changes.** Postgres sends a relation message before a table's first change in a session and again
+  after anything that may have changed it. When one describes other columns than the last, or the catalog
+  disagrees with how the table was described (a new collation, which the message doesn't carry), the table is
+  described again, the next request tracks it anew, and a truncate in its log makes its clients load again.
+  Shape handles include a hash of the table's columns and types, so a handle from before the change names
+  another shape.
 
 ## Restarts and durability
 
