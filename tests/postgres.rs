@@ -259,6 +259,61 @@ async fn health_and_errors() {
 }
 
 #[tokio::test]
+async fn column_changes_need_no_restart() {
+    if pg_url().is_none() {
+        return;
+    }
+    let db = fresh_db(
+        "sl_pg_columns",
+        "create collation ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+         create table todos (id int primary key, owner text, title text);
+         insert into todos values (1, 'ann', 'a'), (2, 'bob', 'b');",
+    )
+    .await;
+    let svc = start("sl_pg_columns", 3311).await;
+    let mut all = Shape::new(&svc, &[("table", "todos")]);
+    let mut ann = Shape::new(&svc, &[("table", "todos"), ("where", r#""owner" = $1"#), ("params[1]", "ann")]);
+    all.until("first load", |s| s.titles() == titles(&["a", "b"])).await;
+    ann.until("first load", |s| s.titles() == titles(&["a"])).await;
+
+    // A new column: clients load again, and its values (an array here) look as in a first load.
+    db.batch_execute("alter table todos add column tags text[]; insert into todos values (3, 'ann', 'c', '{x,y}')")
+        .await
+        .unwrap();
+    let tags = |s: &Shape, title: &str| s.rows.values().find(|r| r["title"] == title).and_then(|r| r.get("tags").cloned());
+    all.until("new column", |s| {
+        s.titles() == titles(&["a", "b", "c"]) && tags(s, "c") == Some(json!(["x", "y"]))
+    })
+    .await;
+    ann.until("new column", |s| s.titles() == titles(&["a", "c"]) && tags(s, "a") == Some(Value::Null))
+        .await;
+    assert!(all.refetches > 0 && ann.refetches > 0);
+
+    // A new collation, which relation messages don't carry: equality is case-insensitive now, which only
+    // Postgres can tell.
+    db.batch_execute("alter table todos alter column owner type text collate ci; insert into todos values (4, 'ANN', 'd', null)")
+        .await
+        .unwrap();
+    ann.until("case-insensitive owner", |s| s.titles() == titles(&["a", "c", "d"])).await;
+    db.batch_execute("insert into todos values (5, 'Ann', 'e', null)").await.unwrap();
+    ann.until("case-insensitive change", |s| s.titles() == titles(&["a", "c", "d", "e"])).await;
+
+    // A dropped column leaves the rows.
+    db.batch_execute("alter table todos drop column tags; update todos set title = 'c2' where id = 3")
+        .await
+        .unwrap();
+    all.until("dropped column", |s| {
+        s.titles() == titles(&["a", "b", "c2", "d", "e"]) && s.rows.values().all(|r| !r.contains_key("tags"))
+    })
+    .await;
+    // Asking for it is the client's mistake now.
+    let res = reqwest::get(format!("{}/v1/shape?table=todos&columns=id,tags&offset=-1", svc.url))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400);
+}
+
+#[tokio::test]
 async fn first_loads_come_in_parts() {
     if pg_url().is_none() {
         return;
