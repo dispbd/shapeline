@@ -127,8 +127,12 @@ pub struct Tracked {
     pub columns: Vec<String>,
     /// The primary key's columns, for message keys.
     pub pk: Vec<String>,
-    /// Postgres: each column's type oid.
+    /// Postgres: each column's type oid as conditions compare it (see `predicate`); 0 for text that Postgres
+    /// must compare (a nondeterministic collation).
     pub types: HashMap<String, u32>,
+    /// A hash of the columns and their types. When they change, the table is tracked anew, and shapes made with
+    /// the old columns are other shapes (their clients load again).
+    pub layout: u64,
 }
 
 impl Tracked {
@@ -241,6 +245,17 @@ impl Engine {
             self.tracking.lock().remove(name);
         }
         r.map_err(|e| anyhow::anyhow!("{e:#}"))
+    }
+
+    /// Forgets how the table `id` looked (its columns changed): the next request tracks it anew. Its change log
+    /// stays.
+    pub fn forget(&self, id: u32) {
+        self.tracking.lock().retain(|_, f| !matches!(f.peek(), Some(Ok(t)) if t.id == id));
+    }
+
+    /// Whether the table `id` has a change log.
+    pub fn tracks(&self, id: u32) -> bool {
+        self.state.read().logs.contains_key(&id)
     }
 
     /// Runs `f` on the log of the table `id`.

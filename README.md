@@ -126,7 +126,6 @@ The benchmarks say yes for fan-out and write rate. What it doesn't do yet:
 - Without `DATA_DIR`, the change log is in memory: a restart replays what is kept from the slot, and a client
   further behind than `KEEP_SECONDS` loads its shapes again.
 - One instance per slot; no cluster.
-- A table's columns are read once; restart after changing a synced table's columns.
 - A composite-type column comes out as its text form in changes (`(1,x)`), though `to_jsonb` gives an object in
   first loads.
 - No compaction, no subset snapshots (`subset__*`). Responses carry cache headers like Electric's, so a CDN or
