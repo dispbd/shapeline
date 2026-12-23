@@ -474,7 +474,7 @@ impl Source for Postgres {
         .boxed()
     }
 
-    fn rows_now<'a>(&'a self, table: &'a Tracked, cond: &'a str) -> BoxFuture<'a, Result<Option<Read>>> {
+    fn rows_now<'a>(&'a self, _engine: &'a Engine, table: &'a Tracked, cond: &'a str) -> BoxFuture<'a, Result<Option<Read>>> {
         async move {
             let (rows, snapshot) = self.select(table, cond, None).await?;
             Ok(Some((rows, snapshot)))
