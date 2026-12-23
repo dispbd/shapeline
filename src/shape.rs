@@ -397,12 +397,18 @@ async fn serve(s: &Arc<Shapes>, q: &[(String, String)]) -> Result<Response> {
                     starts: vec![(None, None)],
                     used: Instant::now(),
                 });
-                p.starts.truncate(k + 1);
-                p.starts.push((Some(next), Some(pos)));
+                // Clients that share a handle through a cache read the parts at their own pace: a part read again
+                // that ends where it did before leaves the later parts as they are. One that ends elsewhere (rows
+                // changed) starts them again, and a client further on loads the shape again.
+                if p.starts.get(k + 1).and_then(|s| s.0.as_ref()) != Some(&next) {
+                    p.starts.truncate(k + 1);
+                    p.starts.push((Some(next), Some(pos)));
+                }
                 headers.push(("electric-offset", offset_of((0, k as u32 + 1))));
             }
             None => {
-                s.parts.lock().remove(&handle);
+                // The parts stay until the sweep drops them: behind a caching proxy, clients that shared the first
+                // part ask for the later ones after this client has finished.
                 if body.len() > 1 {
                     body.push(b',');
                 }

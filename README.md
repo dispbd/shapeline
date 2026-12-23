@@ -15,7 +15,7 @@ against it unchanged.
 
 - **Fast fan-out.** Each change is evaluated once per shape, not once per client, and stored as serialized JSON;
   answering a waiting client is a byte copy. A commit reaches **5000 live clients in about 8 ms** with
-  **50–170 MB** of memory, on one 4-vCPU VM shared with Postgres and the load generator.
+  **50–190 MB** of memory, on one 4-vCPU VM shared with Postgres and the load generator.
 - **Rules that read other tables.** "The todos of the lists I'm a member of" is a subquery. Electric doesn't
   follow the `members` table, so such a shape goes stale when a membership changes. shapeline follows it and
   moves rows into and out of the shape when a membership changes, without making clients reload (about 20 ms
@@ -34,13 +34,17 @@ shapes, time from a commit until every client of its shape has the row.
 
 | | Clients | Inserts/s | Commit → all clients (p50 / p95) | Memory |
 |---|---|---|---|---|
-| **shapeline** (Postgres) | 1000 | 1000 | **8 / 29 ms** | 53 MB |
-| **shapeline** (Postgres) | 5000 | 500 | **8 / 10 ms** | 172 MB |
-| Electric 1.8, tuned, behind Varnish | 1000 | 1000 | 650 / 836 ms | 297 MB |
-| Electric 1.8, tuned, behind Varnish | 5000 | 500 | 16 / 55 ms | 296 MB |
-| Electric 1.8, tuned, no proxy | 1000 | 1000 | 8.8 / 12.9 s (224 missed) | 447 MB |
-| **shapeline** (MongoDB, `$inSelect` rule) | 1000 | 1000 | **2.6 / 3.6 ms** | 87 MB |
+| **shapeline** (Postgres) | 1000 | 1000 | **9–32 / 29–102 ms** | 54–58 MB |
+| **shapeline** (Postgres) | 5000 | 500 | **8 / 10 ms** | 185 MB |
+| Electric 1.8, tuned, behind Varnish | 1000 | 1000 | 632 / 1083 ms | 297 MB |
+| Electric 1.8, tuned, behind Varnish | 5000 | 500 | 18 / 48 ms | 293 MB |
+| Electric 1.8, tuned, no proxy | 1000 | 1000 | 5.7 / 14.2 s (230 missed) | 477 MB |
+| **shapeline** (MongoDB, `$inSelect` rule) | 1000 | 1000 | **4.1 / 7.3 ms** | 93 MB |
 | MongoDB `$lookup` for the same rule | 1000 | 608 | 7.0 / 8.6 s (121 missed) | 2.4 GB |
+
+First loads of a 100,000-row shape by 100 clients at once: shapeline peaks at 140 MB (Electric 1.6 GB), and
+behind Varnish both serve all 100 in about 1.5 s. Measured on 2026-12-22 at 597020b, memory only (with
+`DATA_DIR` the numbers are the same); the shapeline range is four runs, and the `$lookup` row is from 2026-12-09.
 
 Electric was tuned by its documented settings, not by its authors, and everything ran on one shared VM; the
 benchmark pages give the setup, every scenario, and the caveats.
@@ -114,20 +118,22 @@ the slot from filling the disk (`max_slot_wal_keep_size`).
 | [Protocol](docs/protocol.md) | Request parameters, the `deps` extension, errors, health, trust model |
 | [Deployment](docs/deploy.md) | Docker, TLS to managed Postgres, secret and CORS, metrics, the slot and the WAL |
 | [MongoDB](docs/mongodb.md) | Filters, `$inSelect` rules, how changes are followed, index against `$lookup` |
-| [Benchmark](docs/benchmark.md) | shapeline, Electric (default, tuned, behind Varnish) and Bolide's TypeScript engine |
+| [Benchmark](docs/benchmark.md) | shapeline, Electric (default, tuned, behind Varnish) and Bolide's TypeScript engine; live fan-out and first loads of big shapes |
 | [Roadmap](docs/roadmap.md) | What comes after the proof of concept |
 
 ## Status and limits
 
 A proof of concept, built to answer one question for the [Bolide](https://github.com/dispbd/bolide) framework:
 is a sync engine in its own process, in Rust, worth having next to Electric and an in-app TypeScript engine?
-The benchmarks say yes for fan-out and write rate. What it doesn't do yet:
+The benchmarks say yes for fan-out, write rate and memory. What it doesn't do yet:
 
 - Without `DATA_DIR`, the change log is in memory: a restart replays what is kept from the slot, and a client
   further behind than `KEEP_SECONDS` loads its shapes again.
 - One instance per slot; no cluster.
 - A composite-type column comes out as its text form in changes (`(1,x)`), though `to_jsonb` gives an object in
   first loads.
+- Every first load reads the database again: without a proxy, many clients loading one big shape at once cost
+  a read and an encoding each (Electric keeps the snapshot; see the benchmark).
 - No compaction, no subset snapshots (`subset__*`). Responses carry cache headers like Electric's, so a CDN or
   Varnish can collapse requests.
 
@@ -141,7 +147,8 @@ MONGO_URL='mongodb://localhost:27017/?directConnection=true' cargo test --worksp
 
 Postgres needs `wal_level=logical`, MongoDB a replica set; each test makes its own database (and slot). CI runs
 `cargo fmt`, `clippy -D warnings` and the end-to-end tests against both. The load generator is in
-[`bench/`](bench): `cargo build --release --workspace`, then `bench/run.sh NAME http://localhost:3100`.
+[`bench/`](bench): `cargo build --release --workspace`, then `bench/run.sh NAME http://localhost:3100` (live clients),
+`target/release/first-load` (big first loads) or `bench/run-mongo.sh`.
 
 ## License
 

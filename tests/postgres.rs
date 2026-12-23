@@ -356,6 +356,25 @@ async fn first_loads_come_in_parts() {
         assert!(ann.responses < 20, "the parts never end");
     }
     assert_eq!(ann.refetches, 0);
+    // Clients that got the same first part from a cache ask for the later parts after ann has finished, each at
+    // its own pace: one reading an early part doesn't take the later ones from another.
+    let shared = || {
+        let mut c = Shape::new(&svc, &[("table", "todos"), ("where", r#""owner" = $1"#), ("params[1]", "ann")]);
+        c.handle = handle.clone();
+        c
+    };
+    let (mut behind, mut ahead) = (shared(), shared());
+    behind.offset = "0_1".into();
+    behind.poll(false).await;
+    ahead.offset = "0_3".into();
+    ahead.poll(false).await;
+    for c in [&mut behind, &mut ahead] {
+        while !c.up_to_date {
+            c.poll(false).await;
+            assert!(c.responses < 20, "the parts never end");
+        }
+        assert_eq!(c.refetches, 0);
+    }
     // The stream catches up with the changes after the first part.
     let want = titles_in_db(&db, "ann").await;
     ann.until("parts and changes", |s| s.titles() == want).await;
